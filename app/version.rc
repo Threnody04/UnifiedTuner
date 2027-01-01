@@ -1,0 +1,24 @@
+#include <windows.h>
+101 ICON "power.ico"
+1 VERSIONINFO
+ FILEVERSION 4,3,1,0
+ PRODUCTVERSION 4,3,1,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "FileDescription", "Unified Tuner"
+   VALUE "FileVersion", "4.3.1.0"
+   VALUE "ProductName", "Unified Tuner"
+   VALUE "ProductVersion", "4.3.1.0"
+   VALUE "OriginalFilename", "UnifiedTuner.exe"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1200
+ END
+END
