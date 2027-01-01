@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    BUILD NOTES (kernel driver)
+
+    1. Toolset. PlatformToolset stays WindowsKernelModeDriver10.0 because that is
+       the toolset the WDK supplies. It wraps the installed C++ toolset.
+       The WDK's Visual Studio extension normally creates the
+       PlatformToolsets\WindowsKernelModeDriver10.0 bridge for each VS instance.
+       It does not recognise Visual Studio 18, so on such a machine create, under
+         <VS>\MSBuild\Microsoft\VC\<ver>\Platforms\x64\PlatformToolsets\WindowsKernelModeDriver10.0\
+       a Toolset.props that imports the v145 Toolset.props, sets
+       IsKernelModeToolset=true, normalises WDKContentRoot to end with a
+       separator, and imports
+         $(WDKContentRoot)build\$(WDKBuildFolder)\WindowsDriver.Default.props
+         $(WDKContentRoot)build\$(WDKBuildFolder)\$(Platform)\ImportAfter\WDK.$(Platform).WindowsKernelModeDriver.Platform.props
+       plus a Toolset.targets that imports the v145 Toolset.targets.
+
+    2. Include/lib paths. The WDK NuGet package sets WDKContentRoot to a path
+       without a trailing separator, which breaks the WDK's own path
+       concatenations. The km include/library directories are therefore declared
+       explicitly below so the build does not depend on that assembly working.
+
+    3. Signing. This project does not sign the driver. A test-signed build needs
+       Secure Boot disabled plus Windows TESTSIGNING enabled, or a legitimate
+       production signing path. Nothing here bypasses DSE.
+
+    4. Control Flow Guard is deliberately DISABLED for this driver.
+
+       Observed failure: with CFG enabled, the guarded indirect call in
+       CallSetAmount (call qword ptr [__guard_dispatch_icall_fptr]) tripped
+       "Indirect call guard check detected invalid control transfer"
+       (bugcheck 0x139, subcode 0xA) the first time a power target was applied.
+
+       Reason: this driver's whole mechanism is to locate NVIDIA's internal
+       setter functions by signature and call them through function pointers.
+       CFG only permits indirect calls to addresses present in the target
+       module's valid-call-target bitmap, which records address-taken functions.
+       BoardSet and the policy Lookup are address-taken inside nvlddmkm (they are
+       stored in NVIDIA's own structures), so those calls pass. SetAmount and
+       SetEligibility are only ever called directly inside nvlddmkm, are never
+       address-taken, and are therefore absent from that bitmap - so the guard
+       rejects them. A kernel driver cannot register valid call targets belonging
+       to another module, so CFG and this design are incompatible.
+
+       Disabling it removes a mitigation. It does not remove the driver's own
+       target validation (image range + executable section + signature), and this
+       remains a test-signed development driver.
+  -->
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{6C6795C2-8D13-4EB0-99A5-1E96A11A89D2}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword><RootNamespace>Nvpwr</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion><TargetName>Nvpwr</TargetName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType><DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><UseDebugLibraries>false</UseDebugLibraries>
+    <TargetVersion>Windows10</TargetVersion><DriverTargetPlatform>Desktop</DriverTargetPlatform>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType><DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><UseDebugLibraries>true</UseDebugLibraries>
+    <TargetVersion>Windows10</TargetVersion><DriverTargetPlatform>Desktop</DriverTargetPlatform>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" /><ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets"><Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" /></ImportGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>false</TreatWarningAsError><ControlFlowGuard>false</ControlFlowGuard><AdditionalOptions>/utf-8 /guard:cf- %(AdditionalOptions)</AdditionalOptions><AdditionalIncludeDirectories>$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\km;$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\shared;$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\ucrt;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <Link><AdditionalDependencies>Aux_Klib.lib;Wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies><AdditionalLibraryDirectories>$(WDKContentRoot)Lib\$(WindowsTargetPlatformVersion)\km\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories></Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>false</TreatWarningAsError><ControlFlowGuard>false</ControlFlowGuard><AdditionalOptions>/utf-8 /guard:cf- %(AdditionalOptions)</AdditionalOptions><AdditionalIncludeDirectories>$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\km;$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\shared;$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\ucrt;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <Link><AdditionalDependencies>Aux_Klib.lib;Wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies><AdditionalLibraryDirectories>$(WDKContentRoot)Lib\$(WindowsTargetPlatformVersion)\km\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Windows.WDK.x64" Version="10.0.28000.2526" />
+    <PackageReference Include="Microsoft.Windows.SDK.CPP.x64" Version="10.0.28000.1721" />
+  </ItemGroup>
+  <ItemGroup><ClCompile Include="driver.c" /></ItemGroup>
+  <ItemGroup><ClInclude Include="known_builds.h" /><ClInclude Include="layout_621.h" /><ClInclude Include="policy_request.h" /></ItemGroup>
+  <!-- Keep the developer's absolute build path out of public binaries. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Link><AdditionalOptions>/PDBALTPATH:$(TargetName).pdb %(AdditionalOptions)</AdditionalOptions></Link>
+  </ItemDefinitionGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+  <ItemDefinitionGroup><DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign></ItemDefinitionGroup>
+</Project>

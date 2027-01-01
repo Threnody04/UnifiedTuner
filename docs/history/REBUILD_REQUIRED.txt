@@ -1,0 +1,8 @@
+This source tree contains NvpwrControl 3.0 Unified RTX Tuner and must be rebuilt on Windows with MSVC + WDK.
+
+Run PowerShell as Administrator:
+
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\build.ps1
+
+The dist\ folder does contain prebuilt NvpwrControl.exe, NvpwrCtl.exe and Nvpwr.sys, alongside the NvpwrTest.cer test certificate. They are produced by build.ps1 and the driver is signed with the test certificate, so run NvpwrControl.exe as administrator.
