@@ -4,7 +4,7 @@
 namespace Pcf {
 static View simulated{Active,None,225,0};
 static int stops=0, polls=0;
-bool startMw(const Reading&,unsigned){return false;}
+bool startMw(const Reading&,unsigned,unsigned){return false;}
 bool inspect(const Reading&){return false;}
 bool activeSnapshot(const Reading&,unsigned target,View& v){
     v=simulated;return v.state==Active && v.target()==target;
@@ -27,21 +27,34 @@ int wmain(){
     HWND win=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"Tray test",WS_OVERLAPPEDWINDOW,
         -16000,-16000,1080,812,nullptr,nullptr,wc.hInstance,nullptr);
     VERIFY(win && Tray::recreated);
+    SetWindowTextW(g_wEdit,L"225");
+    SetWindowTextW(g_guardEdit[0],L"25");
+    SetWindowTextW(g_guardEdit[1],L"81");
     PowerView::guard=Pcf::simulated;
     PowerView::render();
     PowerView::setWatts(Pcf::stockW);
     VERIFY(!Pcf::stops && Pcf::simulated.state==Pcf::Active);
     for(unsigned tab:{1u,3u,4u,5u}){
         Navigate(win,tab);
-        VERIFY(g_page==tab && (GetWindowLongPtrW(g_stop,GWL_STYLE)&WS_VISIBLE));
+        VERIFY(g_page==tab && !GetDlgItem(win,1306) && (GetWindowLongPtrW(g_refresh,GWL_STYLE)&WS_VISIBLE));
+        VERIFY(!(GetWindowLongPtrW(g_restore,GWL_STYLE)&WS_VISIBLE));
+        SendMessageW(win,WM_COMMAND,1306,0);
+        VERIFY(!Pcf::stops);
     }
-    VERIFY((GetWindowLongPtrW(g_stop,GWL_STYLE)&WS_VISIBLE) && !IsWindowEnabled(g_restartNvidia));
-    SendMessageW(g_stop,BM_CLICK,0,0);
-    VERIFY(Pcf::stops==1 && Pcf::simulated.state==Pcf::Returning);
-    Pcf::stops=0;Pcf::simulated.state=Pcf::Active;
+    VERIFY(!IsWindowEnabled(g_restartNvidia));
     Navigate(win,0);
-    VERIFY(!(GetWindowLongPtrW(g_stop,GWL_STYLE)&WS_VISIBLE));
-    out<<"Cross-page PCF recovery shortcut OK"<<std::endl;
+    VERIFY(GetWindowLongPtrW(g_restore,GWL_STYLE)&WS_VISIBLE);
+    VERIFY(Studio::input(g_restore)==PowerView::restoreLabel());
+    SendMessageW(g_restore,BM_CLICK,0,0);
+    VERIFY(Pcf::stops==1 && Pcf::simulated.state==Pcf::Returning && !IsWindowEnabled(g_restore));
+    VERIFY(PowerView::watts()==Pcf::stockW && Studio::input(g_guardEdit[0])==L"0" && Studio::input(g_guardEdit[1])==L"0");
+    SendMessageW(win,WM_COMMAND,1003,0);
+    VERIFY(Pcf::stops==1);
+    Pcf::simulated.state=Pcf::Restored;PowerView::tick();
+    VERIFY(!Changes::Plan{}.power && !IsWindowEnabled(g_restore));
+    Pcf::stops=0;Pcf::simulated.state=Pcf::Active;
+    SetWindowTextW(g_wEdit,L"225");PowerView::guard=Pcf::simulated;PowerView::render();
+    out<<"Power page only, immediate PCF release, stale target cleared, duplicate blocked PASS"<<std::endl;
     auto minimize=[&](){
         ShowWindow(win,SW_MINIMIZE);
         return Tray::added && !IsWindowVisible(win) && IsIconic(win);

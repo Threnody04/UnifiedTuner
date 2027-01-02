@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include <Windows.h>
 #include <winevt.h>
+#include <powrprof.h>
+#pragma comment(lib,"PowrProf.lib")
 #include <algorithm>
 #include <cstdint>
 #include <cwchar>
@@ -14,7 +16,7 @@ constexpr unsigned base=stockW*1000;
 struct Shared {
     volatile LONG state,reason,cancel,rc;
     volatile LONG64 beat;
-    DWORD owner,targetMw;
+    DWORD owner,targetMw,platform;
     LimitsOption limits;
     volatile LONG64 pair,sampled;
     volatile LONG total;
@@ -74,10 +76,11 @@ struct Device {
         if(writable)write=fn<Command>(0xb78734ab);
         return !writable || write;
     }
-    bool readLimits(Guard::Limits& values,unsigned target,const Guard::Monitor& monitor){
+    bool readLimits(Guard::Limits& values,unsigned target,const Guard::Monitor& monitor,unsigned platform=platformBase){
         header(1,0x10c88);
-        if(read(data) || data[0]!=1 || data[1]!=0x10c88 || data[11]!=315000 ||
+        if(read(data) || data[0]!=1 || data[1]!=0x10c88 || !monitor.validPlatform(platform,data[11]) ||
            data[12]!=150000 || data[13]!=145000)return false;
+        values.total=data[11];
         values.pcf=data[14];
         if(monitor.hardFault(target,values.pcf))return false;
         header(0,0);
@@ -95,6 +98,16 @@ struct Device {
     bool matches(unsigned mw){
         Guard::Limits values;
         return readLimits(values,mw,Guard::Monitor{true}) && values.pcf==mw && values.f7==mw;
+    }
+    void preparePlatform(unsigned tpp,unsigned gpuMw,bool release){
+        // Only request and relinquish fields selected by this session.
+        header(1,0x10c88);data[2]=1;
+        data[11]=release?~0u:tpp;
+        if(gpuMw!=base)data[14]=release?~0u:gpuMw;
+    }
+    int requestPlatform(unsigned tpp,unsigned gpuMw,bool release){
+        preparePlatform(tpp,gpuMw,release);
+        return write(data);
     }
     int request(unsigned mw){
         // Write ONLY ACMaxGPULimit. The release sentinel relinquishes ownership.
@@ -132,8 +145,19 @@ static Reason check(Shared* c, HANDLE parent,const Watch& watch,const Reading& r
     if(!r.events || !r.temperature || r.temperature==UserPower::NA ||
         !r.draw || r.draw==UserPower::NA || r.utilization>100)return SampleFault;
     if(r.reasons&0x60)return Thermal;
-    if(r.reasons&0x88)return Supply;
+    if(r.reasons&0x80)return Supply;
+    if(r.reasons&0x08)return HardwareSlowdown;
     return None;
+}
+static bool platformSupply(){
+    SYSTEM_BATTERY_STATE b{};
+    return CallNtPowerInformation(SystemBatteryState,nullptr,0,&b,sizeof(b))==0 &&
+        b.BatteryPresent && b.AcOnLine && !b.Discharging;
+}
+static bool platformBios(){
+    wchar_t bios[32]{};DWORD n=sizeof(bios);
+    return RegGetValueW(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\BIOS",L"BIOSVersion",
+        RRF_RT_REG_SZ,nullptr,bios,&n)==ERROR_SUCCESS && !wcscmp(bios,L"F.06");
 }
 static State run(Shared* c){
     Handle parent{OpenProcess(SYNCHRONIZE,FALSE,c->owner)};
@@ -143,25 +167,41 @@ static State run(Shared* c){
     auto r=UserPower::Probe();
     const unsigned mw=c->targetMw;
     const auto extra=c->limits;
-    if(!extra.valid() || (extra.celsius && r.temperature>=extra.celsius) || !readyMw(r,mw) || r.identity!=c->gpu){c->reason=Policy;return Rejected;}
+    const unsigned platform=c->platform;
+    auto eligible=[&](const Reading& sample){
+        if(!platform)return readyMw(sample,mw);
+        return platformReady(sample,platform,mw) && platformBios() && platformSupply();
+    };
+    if(!extra.valid() || extra.temperatureReached(r.temperature) || !eligible(r) || r.identity!=c->gpu){c->reason=Policy;return Rejected;}
     Watch watch;
     if(!watch.init()){c->reason=Hardware;return Rejected;}
     Device gpu;
     if(!gpu.init(true)){c->reason=Driver;return Rejected;}
+    // CPU load is a startup condition only. The test may then run a workload.
+    FILETIME idle0{},kernel0{},user0{};
+    if(platform && !GetSystemTimes(&idle0,&kernel0,&user0)){c->reason=SampleFault;return Rejected;}
     for(int i=0;i<4;++i){
         Sleep(250);
         UserPower::Sample(r);
         c->reason=check(c,parent.h,watch,r);
         if(c->reason)return Rejected;
-        if((extra.celsius && r.temperature>=extra.celsius) || !readyMw(r,mw) || !gpu.matches(base)){c->reason=Policy;return Rejected;}
+        if(extra.temperatureReached(r.temperature) || !eligible(r) || !gpu.matches(base)){c->reason=Policy;return Rejected;}
+    }
+    if(platform){
+        FILETIME idle1{},kernel1{},user1{};
+        if(!GetSystemTimes(&idle1,&kernel1,&user1)){c->reason=SampleFault;return Rejected;}
+        auto ticks=[](FILETIME ft){return (ULONGLONG(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;};
+        const auto dt=ticks(kernel1)+ticks(user1)-ticks(kernel0)-ticks(user0);
+        const auto idle=ticks(idle1)-ticks(idle0);
+        if(!dt || idle>dt || (dt-idle)*4>=dt){c->reason=Policy;return Rejected;}
     }
     auto current=UserPower::Probe();
-    if((extra.celsius && current.temperature>=extra.celsius) || current.identity!=r.identity || current.maxMw!=r.maxMw || current.minMw!=r.minMw || !readyMw(current,mw) || !gpu.matches(base)){
+    if(extra.temperatureReached(current.temperature) || current.identity!=r.identity || current.maxMw!=r.maxMw || current.minMw!=r.minMw || !eligible(current) || !gpu.matches(base)){
         c->reason=Policy;return Rejected;
     }
     c->reason=check(c,parent.h,watch,current);
     if(c->reason)return Rejected;
-    c->rc=gpu.request(mw);
+    c->rc=platform?gpu.requestPlatform(platform,mw,false):gpu.request(mw);
     if(c->rc){
         c->reason=Driver;
         UserPower::Sample(r);
@@ -182,18 +222,24 @@ static State run(Shared* c){
             UserPower::Sample(r);
             c->reason=check(c,parent.h,watch,r);
             if(c->reason)break;
+            if(platform && !platformSupply()){c->reason=Supply;break;}
             if(extra.minutes && GetTickCount64()-began>=60000ull*extra.minutes){c->reason=Deadline;break;}
-            if(extra.celsius && r.temperature>=extra.celsius){c->reason=UserTemp;break;}
+            if(extra.temperatureReached(r.temperature)){c->reason=UserTemp;break;}
             if(r.draw>(std::max)(base,mw)+5000){c->reason=OverPower;break;}
             Guard::Limits values{r.enforced};
-            if(monitor.hardFault(mw,r.enforced) || !gpu.readLimits(values,mw,monitor)){c->reason=Policy;break;}
+            if(monitor.hardFault(mw,r.enforced) || !gpu.readLimits(values,mw,monitor,platform?platform:platformBase)){c->reason=Policy;break;}
+            // A TPP-only request never owns the GPU field. Verify stock exactly on startup.
+            if(platform && mw==base && !monitor.active &&
+               (values.enforced!=base || values.pcf!=base || values.f7!=base)){c->reason=Policy;break;}
             const auto decision=monitor.step(mw,values);
             if(decision==Guard::Decision::Release){c->reason=Policy;break;}
-            InterlockedExchange(&c->total,315000);
-            InterlockedExchange64(&c->pair,(LONG64(values.pcf)<<32)|values.f7);
             auto now=GetTickCount64();
             if(now-prev>1500){c->reason=Stale;break;}
             prev=now;
+            // Invalidate the timestamp while publishing the TPP and GPU sample together.
+            InterlockedExchange64(&c->sampled,0);
+            InterlockedExchange(&c->total,values.total);
+            InterlockedExchange64(&c->pair,(LONG64(values.pcf)<<32)|values.f7);
             InterlockedExchange64(&c->sampled,static_cast<LONG64>(now));
             if(!announced && decision==Guard::Decision::Active){
                 announced=true;
@@ -202,7 +248,7 @@ static State run(Shared* c){
         }
     }
     InterlockedExchange(&c->state,Returning);
-    int result=gpu.request(~0u);
+    int result=platform?gpu.requestPlatform(platform,mw,true):gpu.request(~0u);
     if(result)c->rc=result;
     int consecutive=0;
     for(int i=0;i<12;++i){
@@ -235,14 +281,15 @@ int child(const wchar_t* command){
     UserPower::Shutdown();
     return 0;
 }
-bool startMw(const Reading& r,unsigned mw){
-    if(shared || !readyMw(r,mw) || r.identity.size()>=192)return false;
+bool startMw(const Reading& r,unsigned mw,unsigned platform){
+    if(shared || r.identity.size()>=192)return false;
+    if(platform?!platformReady(r,platform,mw):!readyMw(r,mw))return false;
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
     Handle map{CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(Shared),nullptr)};
     if(!map.h)return false;
     auto c=static_cast<Shared*>(MapViewOfFile(map.h,FILE_MAP_WRITE,0,0,sizeof(Shared)));
     if(!c)return false;
-    c->state=Checking;c->owner=GetCurrentProcessId();c->targetMw=mw;c->limits=options;
+    c->state=Checking;c->owner=GetCurrentProcessId();c->targetMw=mw;c->limits=options;c->platform=platform;
     wcscpy_s(c->gpu,r.identity.c_str());
     InterlockedExchange64(&c->beat,static_cast<LONG64>(GetTickCount64()));
     wchar_t exe[32768]{};
@@ -261,7 +308,7 @@ bool startMw(const Reading& r,unsigned mw){
     if(si.lpAttributeList)HeapFree(GetProcessHeap(),0,si.lpAttributeList);
     if(!ok){UnmapViewOfFile(c);return false;}
     CloseHandle(pi.hThread);
-    shared=c;process=pi.hProcess;last={Checking,None,mw/1000,0,mw};
+    shared=c;process=pi.hProcess;last={Checking,None,mw/1000,0,mw};last.platformTarget=platform;
     return true;
 }
 View poll(){
@@ -270,6 +317,7 @@ View poll(){
     bool done=WaitForSingleObject(process,0)==WAIT_OBJECT_0;
     State state=static_cast<State>(InterlockedCompareExchange(&shared->state,0,0));
     last={state,static_cast<Reason>(shared->reason),shared->targetMw/1000,shared->rc,shared->targetMw};
+    last.platformTarget=shared->platform;
     const auto pair=static_cast<ULONGLONG>(InterlockedCompareExchange64(&shared->pair,0,0));
     if(state==Active && pair){
         last.pcf=unsigned(pair>>32); last.f7=unsigned(pair&0xffffffffu);
@@ -282,16 +330,23 @@ View poll(){
     }else if(state>=Restored)last.state=Returning;
     return last;
 }
+static bool readPublished(Shared* session,unsigned target,View& view){
+    const unsigned platform=session->platform;
+    const auto stamp=InterlockedCompareExchange64(&session->sampled,0,0);
+    const auto pair=static_cast<ULONGLONG>(InterlockedCompareExchange64(&session->pair,0,0));
+    const unsigned total=unsigned(InterlockedCompareExchange(&session->total,0,0));
+    if(!stamp || stamp!=InterlockedCompareExchange64(&session->sampled,0,0) ||
+       total!=(platform?platform:platformBase) || GetTickCount64()-static_cast<ULONGLONG>(stamp)>1500 ||
+       session->cancel || session->reason!=None || session->state!=Active)return false;
+    view={Active,None,target/1000,0,target,unsigned(pair>>32),unsigned(pair),total,platform};
+    return true;
+}
 bool activeSnapshot(const Reading& r,unsigned target,View& view){
     if(!shared || !process || WaitForSingleObject(process,0)!=WAIT_TIMEOUT ||
         shared->targetMw!=target || r.identity!=shared->gpu ||
-        (shared->limits.celsius && r.temperature>=shared->limits.celsius))return false;
-    const auto stamp=InterlockedCompareExchange64(&shared->sampled,0,0);
-    const auto pair=static_cast<ULONGLONG>(InterlockedCompareExchange64(&shared->pair,0,0));
-    if(!stamp || GetTickCount64()-static_cast<ULONGLONG>(stamp)>1500 ||
-       shared->cancel || shared->reason!=None || shared->state!=Active)return false;
-    view={Active,None,target/1000,0,target,unsigned(pair>>32),unsigned(pair),unsigned(shared->total)};
-    return true;
+        shared->limits.temperatureReached(r.temperature))return false;
+    if(shared->platform && (!validPlatformTarget(shared->platform) || !r.platformBios() || !platformSupply()))return false;
+    return readPublished(shared,target,view);
 }
 void stop(){if(shared)InterlockedExchange(&shared->cancel,1);}
 void close(){stop();if(process){WaitForSingleObject(process,5500);poll();}}

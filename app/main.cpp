@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <string>
 #include <sstream>
+#include <fstream>
+#include <commdlg.h>
 #include <iomanip>
 #include <initializer_list>
 #include <cstdlib>
@@ -43,10 +45,14 @@ static HWND g_restore = nullptr;
 static HWND g_refresh = nullptr;
 static HWND g_restart = nullptr;
 static HWND g_driverHelp = nullptr;
+static HWND g_adapter=nullptr,g_exportHardware=nullptr;
+static bool g_pickGpu=false;
+static ULONG DetectProfile(const std::wstring& name);
 static HWND g_restartNvidia = nullptr;
 static HWND g_step[2]{},g_guardEdit[2]{},g_guardLabel[2]{},g_guardTitle{},g_guardHelp{},g_sampleTitle{},g_nvEdit{};
 static HWND g_ocSlider[2]{},g_ocCurrent[2]{},g_advanced{},g_advHelp{},g_discard{},g_curveLink{};
 static bool g_direct=false;
+static HWND g_platformEdit{},g_platformLabel{},g_platformNote{},g_platformSlider{},g_platformUnit{},g_platformStep[2]{};
 static bool g_curveMode=false,g_restoreOffsets=false;
 static HWND g_applyAll{},g_curveToggle{},g_popup{};
 static void UpdateApplyAll();
@@ -56,9 +62,11 @@ static bool OffsetSupported(int i){
     return support[i];
 }
 static bool OffsetEditable(int i){return (!g_curveMode || i==1) && OffsetSupported(i);}
-static HWND g_nav[6]{},g_panel{},g_tuneNote{},g_limits{},g_trayHint{},g_stop{};
-static bool g_showStop=false;
+static HWND g_nav[6]{},g_panel{},g_tuneNote{},g_limits{},g_trayHint{};
 static unsigned g_page=0;
+// Page 2 is a child of Diagnostics. Keyboard order follows the visible tabs.
+static constexpr unsigned mainPages[]={0,1,3,4,5};
+static unsigned activeTab(){return g_page==2?5:g_page;}
 static bool g_legacyMode=false,g_legacyTargetSelected=false;
 static void Navigate(HWND hwnd,unsigned page);
 static void TuningFeedback();
@@ -78,6 +86,11 @@ static HWND g_tuneReset = nullptr;
 /* Logging, file location and the driver service lifecycle live in
    nvpwr_service.cpp so this file stays UI-only. */
 
+namespace CpuUi {
+static HWND edit[4]{},slider[4]{},text[25]{};
+static void layout(bool visible,int margin,int inner,int height);
+}
+namespace Perf { static HWND fields[2]{}; }
 #include "ui_theme.h"
 static bool ReadEditLong(HWND h,LONG& value);
 #include "user_power_ui.h"
@@ -361,7 +374,8 @@ static void UpdateTuningSummary()
 static void RefreshExternalProbes()
 {
     if(!g_legacyMode) {
-        ProbeNvapiTuner(g_tuner,AllowSeparateMsvdd());
+        if(PowerView::live.needsPicker())g_tuner={};
+        else ProbeNvapiTuner(g_tuner,AllowSeparateMsvdd());
         UpdateTuningControls();
         UpdateTuningSummary();
         return;
@@ -464,7 +478,7 @@ static void RenderStatus(const NVPWR_STATUS& s)
     }
     const bool unsafe=s.LastOperation.Rollback>=NVPWR_ROLLBACK_FAILED;
     UiSetText(g_state,unsafe?L"Recovery needs verification":top.str().c_str());
-    std::wstring footer=L"Unified Tuner 4.3.1    /    Unified RTX Tuner    ·    x64";
+    std::wstring footer=L"Unified Tuner 4.6.3    /    Unified RTX Tuner    ·    x64";
     if (s.BuildTag[0]) footer+=std::wstring(L"    /    NVIDIA ")+s.BuildTag;
     UiSetText(g_footer,footer.c_str());
 
@@ -531,8 +545,9 @@ static void RenderStatus(const NVPWR_STATUS& s)
 static void Refresh(HWND owner, bool showError)
 {
     if(!g_legacyMode) {
+        PowerView::refresh(false);
         RefreshExternalProbes();
-        PowerView::refresh();
+        PowerView::render();
         return;
     }
     std::wstring error;
@@ -655,6 +670,8 @@ static void RefreshKeepingOffsets(HWND hwnd){
     if(!id.empty() && id==PowerView::live.identity)for(int i=0;i<6;i++)
         if(keep[i] && IsWindowEnabled(g_tuneEdit[i]))SetWindowTextW(g_tuneEdit[i],edits[i].c_str());
 }
+#include "perf_ui.h"
+#include "cpu_ui.h"
 #include "pcf_guard.h"
 #include "studio.h"
 
@@ -675,7 +692,8 @@ static void TuningFeedback(){
         const auto line=range.Supported?Studio::txt(L"设备已读   ",L"Read   ")+std::to_wstring(range.Current)+L" MHz":L"—";
         SetWindowTextW(g_ocCurrent[i],i==0 && g_curveMode?Studio::txt(L"已锁定  ·  GPU 曲线控制",L"Locked  ·  GPU curve"):line.c_str());
     }
-    EnableWindow(g_tuneReset,available && Curve::nativePending());
+    EnableWindow(g_tuneReset,available && !g_pickGpu && Curve::nativePending());
+    EnableWindow(g_curveToggle,!g_pickGpu);
     auto msg=blocked && (g_pendingEdits || Curve::nativePending())?block:
         !available?Studio::txt(L"当前设备没有可写的超频项目。",L"No writable tuning controls on this device."):
         !valid?Studio::txt(L"请按标注范围填写，只有比率可以使用小数。",L"Check the ranges. Only the ratio accepts decimals."):
@@ -698,10 +716,11 @@ static void TuningFeedback(){
 #include "apply_all.h"
 
 static void Navigate(HWND hwnd,unsigned target){
-    if(target>5 || target==2 || g_popup || Studio::confirming || PowerView::closing)return;
+    if(target>5 || (target==2 && g_legacyMode) || g_popup || Studio::confirming || PowerView::closing)return;
     if(Studio::dragging)ReleaseCapture();
-    if(target>=2 && target<=4){
+    if(target>=3 && target<=4){
         if(g_legacyMode)return;
+        if(target==3)OmenCpu::read();
         Studio::page=target==4?0:target-1;
         Studio::open(hwnd);
         if(!Studio::win)return;
@@ -709,12 +728,13 @@ static void Navigate(HWND hwnd,unsigned target){
         Studio::actions();
     }else{
         g_page=target;
+        if(target==2){Perf::refresh();CpuUi::refresh();}
         EnableWindow(g_refresh,g_legacyMode || !PowerView::busy());
         UiLayout(hwnd);
         TuningFeedback();
     }
     for(auto h:g_nav)InvalidateRect(h,nullptr,FALSE);
-    UpdateApplyAll();SetFocus(g_nav[g_page]);
+    UpdateApplyAll();SetFocus(g_nav[activeTab()]);
     InvalidateRect(hwnd,nullptr,TRUE);
 }
 
@@ -739,6 +759,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         };
         g_title=label(L"Unified Tuner");UiFont(g_title,g_uiHeadingFont);
         g_subtitle=label(L"GPU power settings");
+        g_adapter=CreateWindowW(WC_COMBOBOXW,L"",WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL,
+            0,0,0,0,hwnd,(HMENU)1011,nullptr,nullptr);
+        SetWindowTheme(g_adapter,L"DarkMode_CFD",nullptr);
+        SetWindowSubclass(g_adapter,UiComboProc,2,0);
         /* CBS_OWNERDRAWFIXED + CBS_HASSTRINGS: the drop-down is painted by
            UiDrawComboItem so the field and the popup rows get Win11 rounded
            chrome instead of the square stock control. */
@@ -766,15 +790,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_restart=CreateWindowW(L"BUTTON",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,0,hwnd,(HMENU)1005,nullptr,nullptr);
         g_driverHelp=CreateWindowW(L"BUTTON",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,0,hwnd,(HMENU)1006,nullptr,nullptr);
         for(HWND control:{g_restore,g_refresh,g_restart,g_driverHelp})UiFont(control);
-        UiSetText(g_restore,L"Restore OEM");UiSetText(g_refresh,L"Refresh");
+        UiSetText(g_restore,PowerView::restoreLabel());UiSetText(g_refresh,L"Refresh");
         UiSetText(g_restart,L"Restart helper");UiSetText(g_driverHelp,L"Driver help");
 
         for(int i=0;i<6;i++){
             g_nav[i]=CreateWindowW(L"BUTTON",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,0,hwnd,(HMENU)(INT_PTR)(1300+i),nullptr,nullptr);
             UiAttachButton(g_nav[i]);
         }
-        g_stop=CreateWindowW(L"BUTTON",L"",WS_CHILD|WS_TABSTOP,0,0,0,0,hwnd,(HMENU)1306,nullptr,nullptr);
-        UiAttachButton(g_stop);UiFont(g_stop);
         g_tuneNote=label(L"");g_limits=label(L"");g_trayHint=label(L"");
         SetWindowLongPtrW(g_trayHint,GWL_STYLE,GetWindowLongPtrW(g_trayHint,GWL_STYLE)|SS_RIGHT);
         auto action=[&](int id,const wchar_t* text){
@@ -795,6 +817,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetWindowTheme(g_ocSlider[i],L"DarkMode_Explorer",nullptr);
         }
         g_nvEdit=entry(1224,L"");
+        auto powerSlider=[&](int id,int low,int high,int initial,const wchar_t* name){
+            HWND slider=CreateWindowW(TRACKBAR_CLASSW,name,WS_CHILD|WS_TABSTOP|TBS_NOTICKS|TBS_BOTH,0,0,0,0,hwnd,(HMENU)(INT_PTR)id,nullptr,nullptr);
+            SendMessageW(slider,TBM_SETRANGE,TRUE,MAKELONG(low,high));
+            SendMessageW(slider,TBM_SETPAGESIZE,0,5);
+            SendMessageW(slider,TBM_SETPOS,TRUE,initial);
+            SetWindowTheme(slider,L"DarkMode_Explorer",nullptr);
+            return slider;
+        };
+        Cpu::begin();
+        for(int i=0;i<25;++i)CpuUi::text[i]=label(L"");
+        for(int i=0;i<4;++i){
+            CpuUi::slider[i]=powerSlider(1400+i,Cpu::CpuLimits::low[i],Cpu::CpuLimits::high[i],
+                Cpu::CpuLimits::low[i],CpuUi::names[i]);
+            CpuUi::edit[i]=entry(1410+i,L"");
+        }
+        CpuUi::discard=action(1420,L"");CpuUi::reset=action(1421,L"");CpuUi::backend=action(1422,L"");
+        Perf::create(hwnd,label,action,entry);
+        g_platformSlider=powerSlider(1226,Pcf::platformBase/1000,Pcf::platformMax/1000,Pcf::platformBase/1000,L"TPP (W)");
+        g_platformUnit=label(L"W");
+        g_platformStep[0]=action(1227,L"− 1");g_platformStep[1]=action(1228,L"+ 1");
+        g_platformEdit=entry(1225,L"315");g_platformLabel=label(L"");g_platformNote=label(L"");
         g_discard=action(1122,L"");g_curveLink=action(1123,L"");
         g_curveToggle=action(1124,L"");g_applyAll=action(1125,L"");
         Studio::caption();
@@ -816,25 +859,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         for(HWND button:{g_restore,g_refresh,g_restart,g_driverHelp,g_tuneReset,g_restartNvidia})
             UiAttachButton(button);
 
-        g_wSlider=CreateWindowW(TRACKBAR_CLASSW,L"",WS_CHILD|WS_TABSTOP|TBS_NOTICKS|TBS_BOTH,0,0,0,0,hwnd,(HMENU)1200,nullptr,nullptr);
-        SendMessageW(g_wSlider,TBM_SETRANGE,TRUE,MAKELONG(Pcf::floorW,Pcf::topW));
-        SendMessageW(g_wSlider,TBM_SETPAGESIZE,0,5);
-        SendMessageW(g_wSlider,TBM_SETPOS,TRUE,175);
-        g_wEdit=CreateWindowW(L"EDIT",L"175",WS_CHILD|WS_TABSTOP|ES_CENTER,0,0,0,0,hwnd,(HMENU)1201,nullptr,nullptr);
+        g_wSlider=powerSlider(1200,Pcf::floorW,Pcf::topW,Pcf::stockW,L"GPU (W)");
+        g_wEdit=CreateWindowW(L"EDIT",std::to_wstring(Pcf::stockW).c_str(),WS_CHILD|WS_TABSTOP|ES_CENTER,0,0,0,0,hwnd,(HMENU)1201,nullptr,nullptr);
         SendMessageW(g_wEdit,EM_SETLIMITTEXT,7,0);
         g_wUnit=label(L"W");ShowWindow(g_wUnit,SW_HIDE);
         for(int i=0;i<4;++i){
-            g_quick[i]=CreateWindowW(L"BUTTON",(std::to_wstring(Pcf::presets[i])+L" W").c_str(),
+            g_quick[i]=CreateWindowW(L"BUTTON",L"",
                 WS_CHILD|WS_TABSTOP,0,0,0,0,hwnd,(HMENU)(INT_PTR)(1210+i),nullptr,nullptr);
             UiAttachButton(g_quick[i]);
         }
-        SetWindowTheme(g_wSlider,L"DarkMode_Explorer",nullptr);
         g_details=label(L"System diagnostics");
+        g_exportHardware=action(1012,L"");
         g_status=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL,0,0,0,0,hwnd,nullptr,nullptr,nullptr);UiFont(g_status);
         g_note=label(L"Experimental targets require validation on your device.");
         g_tuningInfo=label(L"Running capability probes...");
         SetWindowLongPtrW(g_tuningInfo,GWL_STYLE,GetWindowLongPtrW(g_tuningInfo,GWL_STYLE)|SS_RIGHT);
-        g_footer=label(L"Unified Tuner 4.3.1    /    Unified RTX Tuner    ·    x64");
+        g_footer=label(L"Unified Tuner 4.6.3    /    Unified RTX Tuner    ·    x64");
         SetWindowSubclass(g_language,UiComboProc,2,0);
         SetWindowSubclass(g_combo,UiComboProc,2,0);
         UiLayout(hwnd);
@@ -864,21 +904,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_HSCROLL:
+        for(int i=0;i<4;++i)if(reinterpret_cast<HWND>(lParam)==CpuUi::slider[i] && g_page==2 && IsWindowEnabled(CpuUi::slider[i])){
+            SetEditLong(CpuUi::edit[i],LONG(SendMessageW(CpuUi::slider[i],TBM_GETPOS,0,0)));return 0;
+        }
+        if(reinterpret_cast<HWND>(lParam)==g_platformSlider && g_customView && IsWindowEnabled(g_platformSlider) && !PowerView::busy())
+            SetEditLong(g_platformEdit,LONG(SendMessageW(g_platformSlider,TBM_GETPOS,0,0)));
         for(int i=0;i<2;i++)if(OffsetEditable(i) && reinterpret_cast<HWND>(lParam)==g_ocSlider[i])
             {g_restoreOffsets=false;SetEditLong(g_tuneEdit[i],LONG(SendMessageW(g_ocSlider[i],TBM_GETPOS,0,0)));}
-        if(reinterpret_cast<HWND>(lParam)==g_wSlider && g_customView)
+        if(reinterpret_cast<HWND>(lParam)==g_wSlider && (g_customView || g_direct))
             PowerView::setWatts(static_cast<unsigned>(SendMessageW(g_wSlider,TBM_GETPOS,0,0)));
         return 0;
     case WM_TIMER:
-        
+
         if(wParam==PowerView::timer && !g_legacyMode && (!IsIconic(hwnd) || PowerView::busy())){
             const bool wasBusy=PowerView::busy();
             PowerView::tick();
             if(Changes::combinedChecking && PowerView::guard.state!=Pcf::Checking){
                 Changes::combinedChecking=false;
                 if(PowerView::guard.state!=Pcf::Active && !PowerView::closing)
-                    MessageBoxW(g_popup?g_popup:hwnd,Studio::txt(L"功耗未通过核验。先前已核验的频率或曲线仍可能生效，请检查。",
-                        L"Power unverified. Earlier tuning may still be applied."),L"Unified Tuner",MB_ICONWARNING);
+                    MessageBoxW(g_popup?g_popup:hwnd,Studio::txt(L"功耗未通过核验。之前的 CPU 请求、频率或曲线仍可能生效，请检查。",
+                        L"Power unverified. CPU or clock changes may remain."),L"Unified Tuner",MB_ICONWARNING);
             }
             if(wasBusy && PowerView::guard.state==Pcf::Unverified){
                 // Never strand an unconfirmed recovery behind a hidden window.
@@ -889,10 +934,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     PowerView::closing=false;
                     Navigate(hwnd,0);
                     MessageBoxW(hwnd,PowerView::tr(
-                        L"Could not confirm 175 W. Exit cancelled. Stop the workload and refresh.",
-                        L"未能确认恢复到 175 W，已取消退出。请停止负载并刷新检查。",
-                        L"Возврат к 175 Вт не подтверждён. Выход отменён. Остановите нагрузку и обновите данные."),
-                        L"Unified Tuner 4.3.1",MB_OK|MB_ICONWARNING);
+                        L"Could not verify the platform and GPU defaults. Exit cancelled. Stop the workload and refresh.",
+                        L"未能确认平台与显卡已恢复默认，已取消退出。请停止负载并刷新检查。",
+                        L"Возврат к исходным лимитам не подтверждён. Выход отменён. Остановите нагрузку и обновите данные."),
+                        L"Unified Tuner 4.6.3",MB_OK|MB_ICONWARNING);
                 }
             }else if(PowerView::closing && !PowerView::busy()){
                 PowerView::closing=false;
@@ -900,6 +945,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }else if(Tray::added && !Tray::sync(hwnd))Tray::show(hwnd);
         }
         if(wParam==PowerView::timer){
+            Cpu::sample();CpuUi::watch(Cpu::live);CpuUi::render();
             Studio::tick();
             UpdateApplyAll();
             if(g_page==1 && !g_legacyMode)TuningFeedback();
@@ -908,23 +954,45 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_COMMAND:
         if(PowerView::closing || g_popup || (Studio::confirming && HIWORD(wParam)!=EN_CHANGE))return 0;
         struct UpdateAfterCommand { ~UpdateAfterCommand(){if(g_applyAll)UpdateApplyAll();} } updateAfterCommand;
+        if(LOWORD(wParam)>=1430 && LOWORD(wParam)<=1439){Perf::command(hwnd,LOWORD(wParam),HIWORD(wParam));return 0;}
         if(!g_legacyMode && (PowerView::busy() || PowerView::guard.state==Pcf::Unverified) &&
            (LOWORD(wParam)==1005 || LOWORD(wParam)==1007))return 0;
+        if(HIWORD(wParam)==EN_CHANGE && (LOWORD(wParam)>=1410 && LOWORD(wParam)<=1413)){
+            CpuUi::changed(LOWORD(wParam)-1410);return 0;
+        }
+        if(LOWORD(wParam)==1422 && g_page==2 && IsWindowEnabled(CpuUi::backend)){
+            CpuUi::switchBackend();return 0;
+        }
+        if(LOWORD(wParam)==1420 && g_page==2){
+            CpuUi::discardEdits();return 0;
+        }
+        if(LOWORD(wParam)==1421 && g_page==2 && IsWindowEnabled(CpuUi::reset)){
+            CpuUi::fill(CpuUi::direct?CpuUi::sdkInitial:CpuUi::initial,true);return 0;
+        }
         if(LOWORD(wParam)>=1110 && LOWORD(wParam)<1116 && HIWORD(wParam)==EN_CHANGE){
             if(g_restoreOffsets && GetFocus()==reinterpret_cast<HWND>(lParam))g_restoreOffsets=false;
             int i=LOWORD(wParam)-1110;LONG value{};
             if(i<2 && ReadEditLong(g_tuneEdit[i],value))SendMessageW(g_ocSlider[i],TBM_SETPOS,TRUE,value);
             TuningFeedback();
         }
-        if((LOWORD(wParam)==1220 || LOWORD(wParam)==1221) && g_customView && !PowerView::busy()){
-            auto mw=PowerView::targetMw(g_wEdit);
-            if(mw)SetWindowTextW(g_wEdit,PowerView::digits((std::clamp)(LOWORD(wParam)==1220?mw-100:mw+100,150000u,250000u)).c_str());
+        if((LOWORD(wParam)==1227 || LOWORD(wParam)==1228) && HIWORD(wParam)==BN_CLICKED && g_customView && !PowerView::busy()){
+            const int i=LOWORD(wParam)-1227;
+            const auto total=PowerView::platformMw();
+            if(total && IsWindowEnabled(g_platformStep[i]))SetEditLong(g_platformEdit,LONG(total/1000)+(i?1:-1));
             return 0;
         }
-        if(HIWORD(wParam)==EN_CHANGE && ((g_customView && (LOWORD(wParam)==1222 || LOWORD(wParam)==1223)) ||
+        if((LOWORD(wParam)==1220 || LOWORD(wParam)==1221) && (g_customView || g_direct) && !PowerView::busy()){
+            auto box=g_direct?g_nvEdit:g_wEdit;
+            auto mw=PowerView::targetMw(box);
+            if(mw)SetWindowTextW(box,PowerView::digits((std::clamp)(LOWORD(wParam)==1220?mw-100:mw+100,5000u,250000u)).c_str());
+            return 0;
+        }
+        if(HIWORD(wParam)==EN_CHANGE && ((g_customView && (LOWORD(wParam)==1222 || LOWORD(wParam)==1223 || LOWORD(wParam)==1225)) ||
             (g_direct && LOWORD(wParam)==1224))){PowerView::selection();return 0;}
-        if(g_customView && LOWORD(wParam)>=1210 && LOWORD(wParam)<1214 && HIWORD(wParam)==BN_CLICKED){
-            PowerView::setWatts(Pcf::presets[LOWORD(wParam)-1210]);return 0;
+        if((g_customView || g_direct) && LOWORD(wParam)>=1210 && LOWORD(wParam)<1214 && HIWORD(wParam)==BN_CLICKED){
+            const auto mw=Pcf::recommendations(PowerView::live,g_direct)[LOWORD(wParam)-1210];
+            if(mw && !PowerView::busy())SetWindowTextW(g_direct?g_nvEdit:g_wEdit,PowerView::digits(mw).c_str());
+            return 0;
         }
         if(g_customView && LOWORD(wParam)==1201 && HIWORD(wParam)==EN_CHANGE){
             PowerView::selection();return 0;
@@ -953,12 +1021,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         case 1125:if(HIWORD(wParam)==BN_CLICKED)ApplyAll(hwnd);return 0;
-        case 1306:
-            if(PowerView::busy() && PowerView::guard.state!=Pcf::Returning)Pcf::stop();
-            return 0;
         case 1300:case 1301:case 1302:case 1303:case 1304:case 1305:
-            if(HIWORD(wParam)==BN_CLICKED)Navigate(hwnd,LOWORD(wParam)-1300);
+            if(HIWORD(wParam)==BN_CLICKED && (LOWORD(wParam)!=1302 || g_page==5))Navigate(hwnd,LOWORD(wParam)-1300);
             return 0;
+        case 1012:
+            if(HIWORD(wParam)==BN_CLICKED && !g_legacyMode && !Studio::confirming && !g_popup)PowerView::saveHardware(hwnd);
+            return 0;
+        case 1011: {
+            if(HIWORD(wParam)!=CBN_SELCHANGE || !g_pickGpu || g_legacyMode)return 0;
+            const auto choice=SendMessageW(g_adapter,CB_GETCURSEL,0,0);
+            auto& reading=PowerView::live;
+            const auto cancel=[&](){SendMessageW(g_adapter,CB_SETCURSEL,reading.adapter==UserPower::NA?0:reading.adapter+1,0);};
+            if(choice<=0 || unsigned(choice-1)==reading.adapter || g_popup || Studio::confirming ||
+                PowerView::busy() || PowerView::session.pending() || PowerView::guard.state==Pcf::Unverified ||
+                Curve::nativePending() || Studio::hasCurve() || g_restoreOffsets){cancel();return 0;}
+            if((g_drafts[0] || g_drafts[1]) && MessageBoxW(hwnd,Studio::txt(
+                L"切换显卡将清除未应用的草稿，已保存的方案不受影响。继续？",
+                L"Switch GPU and discard unapplied edits? Saved profiles will be kept."),
+                L"Unified Tuner",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES){cancel();return 0;}
+            if(!UserPower::ChooseAdapter(reading,unsigned(choice-1))){cancel();return 0;}
+            g_curveMode=false;g_pendingEdits=false;
+            Refresh(hwnd,false);
+            if(Studio::win){Studio::loadCurve();Studio::record();Studio::hint();Studio::actions();InvalidateRect(Studio::win,nullptr,FALSE);}
+            Studio::modeLabels();UiLayout(hwnd);UpdateApplyAll();
+            return 0;
+        }
         case 1010:
             if(HIWORD(wParam)==CBN_SELCHANGE) {
                 UiLanguageChanged(hwnd);Studio::caption();Studio::reflow();
@@ -968,14 +1055,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         case 1002:case 1100:return 0; // Old per-page apply IDs are inert.
         case 1003:
+            if(g_page!=0 || HIWORD(wParam)!=BN_CLICKED || !IsWindowEnabled(g_restore) || Studio::confirming || g_popup)return 0;
             if(!g_legacyMode) { PowerView::restore(hwnd);UpdateApplyAll();return 0; }
             g_legacyTargetSelected=false;
             LogLine(L"UI Restore OEM clicked");
-            RestoreStock();
+            if(RestoreStock()){UiComboMessage(g_combo,CB_SETCURSEL,0,0);UiSelection();}
             return 0;
         case 1004:
             if(!g_legacyMode){
+                if(g_page==2){Perf::refresh();CpuUi::refresh(true);Cpu::sample();UiLayout(hwnd);InvalidateRect(hwnd,nullptr,TRUE);return 0;}
                 if(PowerView::busy())return 0;
+                if(g_page==3){OmenCpu::read();if(Studio::Monitor::mode==5)Studio::Monitor::readPolicy();}
                 const bool reloadCurve=Studio::win && (g_page==1 || Studio::identity!=PowerView::live.identity);
                 if(reloadCurve && Studio::draft!=Studio::table.offsets() && MessageBoxW(hwnd,Studio::txt(
                     L"重新读取会替换曲线草稿。继续？",L"Reload and replace the curve draft?"),
@@ -997,6 +1087,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             Refresh(hwnd, true);
             return 0;
         case 1005: {
+            if(Perf::book.dirty() || CpuUi::editing){
+                MessageBoxW(hwnd,Studio::txt(L"请先处理 CPU 草稿。",L"Resolve CPU drafts first."),L"Unified Tuner",MB_ICONINFORMATION);return 0;
+            }
+            if(g_pickGpu)return 0;
             if(Studio::hasCurve()){Studio::notice(hwnd);return 0;}
             if(!g_legacyMode) {
                 if(PowerView::session.pending()) return 0;
@@ -1004,7 +1098,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     L"Start the optional test-signed Nvpwr driver and probe XMG? Windows signing policy still applies.",
                     L"是否进入旧版模式？这将尝试启动测试签名的 Nvpwr 驱动并探测 XMG 服务。系统签名策略保持不变。",
                     L"Запустить тестовый драйвер Nvpwr и проверить XMG?"),
-                    L"Unified Tuner 4.3.1",MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK) return 0;
+                    L"Unified Tuner 4.6.3",MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK) return 0;
                 if(g_restoreOffsets)return 0;
                 if(g_curveMode)Studio::switchMode();
                 g_legacyMode=true;
@@ -1043,6 +1137,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         case 1007: {
+            if(g_pickGpu)return 0;
             if(Studio::hasCurve()){Studio::notice(hwnd);return 0;}
             if(PowerView::session.pending()) return 0;
             if (UiMessage(hwnd,
@@ -1084,7 +1179,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 L"User mode uses NVML and HP firmware profiles on supported hardware. Secure Boot can stay on. Undo restores the first session value. Close other power tools. Legacy mode requires a loadable Nvpwr driver.",
                 L"用户态支持 PCF 自定义功耗、NVML 和 HP 档位。PCF 以驱动上限为准，恢复 175 W 后可以重新应用。温控由驱动负责。请勿同时使用多个调节工具。旧版模式需要 Nvpwr 驱动。",
                 L"NVML и профили HP без тестовой подписи. Не запускайте другие утилиты одновременно. Режим драйвера требует Nvpwr."),
-                L"Unified Tuner 4.3.1",MB_OK);
+                L"Unified Tuner 4.6.3",MB_OK);
             return 0;
         }
 
@@ -1092,6 +1187,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     case WM_NOTIFY:
         if(lParam && (reinterpret_cast<NMHDR*>(lParam)->hwndFrom==g_wSlider ||
+            reinterpret_cast<NMHDR*>(lParam)->hwndFrom==CpuUi::slider[0] ||
+            reinterpret_cast<NMHDR*>(lParam)->hwndFrom==CpuUi::slider[1] ||
+            reinterpret_cast<NMHDR*>(lParam)->hwndFrom==CpuUi::slider[2] ||
+            reinterpret_cast<NMHDR*>(lParam)->hwndFrom==CpuUi::slider[3] ||
+            reinterpret_cast<NMHDR*>(lParam)->hwndFrom==g_platformSlider ||
             reinterpret_cast<NMHDR*>(lParam)->hwndFrom==g_ocSlider[0] || reinterpret_cast<NMHDR*>(lParam)->hwndFrom==g_ocSlider[1]))
             return UiTrackbar(reinterpret_cast<NMCUSTOMDRAW*>(lParam));
         break;
@@ -1179,16 +1279,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if(Tray::added && (PowerView::guard.state==Pcf::Unverified || PowerView::session.pending()))
             Tray::show(hwnd);
         if(PowerView::guard.state==Pcf::Unverified && MessageBoxW(hwnd,PowerView::tr(
-            L"Recovery to 175 W is unconfirmed. Stop the workload and check the active limit. Exit anyway?",
-            L"尚未确认恢复到 175 W。请停止负载并检查执行上限。仍然退出吗？",
-            L"Возврат к 175 Вт не подтверждён. Выйти?"),L"Unified Tuner 4.3.1",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES)return 0;
+            L"Power recovery is unconfirmed. Stop the workload and check the active limit. Exit anyway?",
+            L"尚未确认平台与显卡已恢复默认。请停止负载并检查执行上限。仍然退出吗？",
+            L"Возврат к исходным лимитам не подтверждён. Выйти?"),L"Unified Tuner 4.6.3",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES)return 0;
         if(PowerView::session.pending() && MessageBoxW(hwnd,PowerView::tr(
             L"Exit without undoing power changes? The session baseline will be lost.",
             L"功耗更改尚未撤销。退出会丢失本次初始值，仍要退出吗？",
             L"Выйти без возврата профиля?"),
-            L"Unified Tuner 4.3.1",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return 0;
+            L"Unified Tuner 4.6.3",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return 0;
         break;
     case WM_DESTROY:
+        Cpu::close();
         Tray::removeIcon(hwnd);
         KillTimer(hwnd,PowerView::timer);
         Pcf::close();
@@ -1241,7 +1342,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR command, int nCmdShow)
     }
     ResolveLogPath();
     LogLine(L"============================================================");
-    LogLine(L"Unified Tuner 4.3.1 starting");
+    LogLine(L"Unified Tuner 4.6.3 starting");
     LogLine(L"Log file: " + g_logPath);
     EnablePerMonitorDpiV2();
     UiInit();
@@ -1262,7 +1363,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR command, int nCmdShow)
     const int width=(int)(std::min)(LONG(UiScale(988)),work.right-work.left);
     const int height=(int)(std::min)(LONG(UiScale(744)),work.bottom-work.top);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName,
-        UiIsChinese() ? L"Unified Tuner 4.3.1 — 统一 RTX 调优器" : L"Unified Tuner 4.3.1",
+        UiIsChinese() ? L"Unified Tuner 4.6.3 — 统一 RTX 调优器" : L"Unified Tuner 4.6.3",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         (work.left+work.right-width)/2, (work.top+work.bottom-height)/2, width, height, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 2;
@@ -1284,9 +1385,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR command, int nCmdShow)
             }
         }else if(msg.message==WM_KEYDOWN && IsWindowEnabled(hwnd) && (msg.hwnd==hwnd || IsChild(hwnd,msg.hwnd))){
             if((GetKeyState(VK_CONTROL)&0x8000) && msg.wParam>='1' && msg.wParam<='5'){
-                const unsigned pages[]={0,1,3,4,5};Navigate(hwnd,pages[msg.wParam-'1']);continue;
+                Navigate(hwnd,mainPages[msg.wParam-'1']);continue;
             }
-            if(msg.wParam==VK_ESCAPE && g_page!=0){Navigate(hwnd,0);continue;}
+            if(msg.wParam==VK_ESCAPE && g_page!=0){Navigate(hwnd,g_page==2?5:0);continue;}
             if(msg.wParam==VK_TAB && IsDialogMessageW(hwnd,&msg))continue;
         }
         TranslateMessage(&msg);

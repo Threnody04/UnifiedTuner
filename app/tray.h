@@ -27,7 +27,7 @@ static void removeIcon(HWND hwnd){
 }
 static bool sync(HWND hwnd){
     if(!available)return false;
-    std::wstring tip=L"Unified Tuner 4.3.1";
+    std::wstring tip=L"Unified Tuner 4.6.3";
     if(!g_legacyMode && PowerView::guard.state!=Pcf::Idle)
         tip+=L"  ·  "+PowerView::status();
     if(added && tip==lastTip)return true;
@@ -64,7 +64,7 @@ static void popup(HWND hwnd,WPARAM point){
     AppendMenuW(menu,MF_STRING,openId,tr(L"Show window",L"显示窗口",L"Показать окно"));
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_STRING,exitId,PowerView::busy()?
-        tr(L"Restore 175 W and exit",L"恢复 175 W 并退出",L"Вернуть 175 Вт и выйти"):
+        tr(L"Restore defaults and exit",L"恢复默认并退出",L"Сбросить и выйти"):
         tr(L"Exit",L"退出",L"Выход"));
     SetMenuDefaultItem(menu,openId,FALSE);
     POINT pt{static_cast<short>(LOWORD(point)),static_cast<short>(HIWORD(point))};

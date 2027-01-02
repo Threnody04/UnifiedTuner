@@ -15,6 +15,7 @@ $h=[IO.File]::ReadAllText("$root\app\pcf_session.h")
 $src=[IO.File]::ReadAllText("$root\app\pcf_session.cpp")
 if(!$src.Contains('Guard::Monitor monitor{};')){throw 'Unexpected guard version'}
 $src=$src.Replace('Guard::Monitor monitor{};', 'Guard::Monitor monitor{true};')
+$src=$src.Replace('const unsigned platform=c->platform;', 'const unsigned platform=c->platform;if(platform)return Rejected;')
 if(!$h.Contains('mw<=r.maxMw;') -or !$src.Contains('if(r.reasons&0x60)return Thermal;')){throw 'Unexpected worker version'}
 $h=$h.Replace('mw<=r.maxMw;', 'mw<=r.maxMw && mw==250000 && r.maxMw==250000 && r.minMw==5000 && r.temperature<=65 && r.utilization<=15 && r.draw<65000;')
 $src=$src.Replace('if(r.reasons&0x60)return Thermal;', 'if(r.temperature>65 || r.utilization>15 || r.draw>=65000)return SampleFault; if(r.reasons&0x60)return Thermal;')

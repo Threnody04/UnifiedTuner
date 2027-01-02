@@ -39,11 +39,13 @@ $package = Join-Path $work 'package'
 New-Item -ItemType Directory -Path $package,$logs | Out-Null
 Write-Host "Build logs: $logs"
 
-# Never stage old binaries, NuGet intermediates or generated MSBuild files.
+# Ignore legacy project files left by upgrades, as well as old build products.
+$projectFiles = @{ app = 'UnifiedTuner.vcxproj'; cli = 'NvpwrCtl.vcxproj'; driver = 'Nvpwr.vcxproj' }
 function Copy-NvpwrSources($Component) {
     $dir = New-Item -ItemType Directory -Path "$work\$Component"
     Get-ChildItem -LiteralPath "$PSScriptRoot\$Component" -File |
-        Where-Object Extension -in '.c','.cpp','.h','.hpp','.vcxproj','.rc','.ico','.props','.targets' |
+        Where-Object { $_.Extension -in '.c','.cpp','.h','.hpp','.rc','.ico','.props','.targets' -or
+                       $_.Name -eq $projectFiles[$Component] } |
         Copy-Item -Destination $dir.FullName
 }
 Copy-NvpwrSources shared
@@ -61,8 +63,8 @@ if (!$UserModeOnly) {
 }
 foreach ($component in 'app','cli') {
     Copy-NvpwrSources $component
-    $project = Get-ChildItem -LiteralPath "$work\$component" -Filter '*.vcxproj' -File
-    Invoke-NvpwrProject $project.FullName $Configuration "$logs\$component.log"
+    $project = Join-Path "$work\$component" $projectFiles[$component]
+    Invoke-NvpwrProject $project $Configuration "$logs\$component.log"
 }
 Copy-Item -LiteralPath "$work\app\x64\$Configuration\UnifiedTuner.exe",
     "$work\cli\x64\$Configuration\NvpwrCtl.exe","$PSScriptRoot\collect-debug.ps1",
@@ -72,6 +74,11 @@ Copy-Item -LiteralPath "$work\app\x64\$Configuration\UnifiedTuner.exe",
     "$PSScriptRoot\tools\test-8e9a-pcf.ps1","$PSScriptRoot\tools\measure-8e9a-tpp.ps1",
     "$PSScriptRoot\tools\collect-pcf-baseline.ps1" -Destination $package
 
+$compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+& $compiler /nologo /platform:x64 /optimize+ /target:exe /warnaserror+ /reference:System.Management.dll /reference:System.ServiceProcess.dll /reference:System.Windows.Forms.dll "/out:$package\CpuSdk.exe" "$PSScriptRoot\app\CpuSdk.cs"
+if ($LASTEXITCODE) { throw 'CPU SDK bridge build failed' }
+& "$package\CpuSdk.exe" --selftest
+if ($LASTEXITCODE) { throw 'CPU SDK offline checks failed' }
 Write-NvpwrManifest $package $target $Configuration $rows $id
 $zipName = "UnifiedTuner-$target-x64-$Configuration.zip"
 Compress-Archive -Path "$package\*" -DestinationPath "$work\$zipName"

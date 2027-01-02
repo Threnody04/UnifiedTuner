@@ -8,8 +8,9 @@ $manifest = Get-Content -LiteralPath "$Directory\manifest.json" -Raw -Encoding U
 $names = @($manifest.files.name)
 if ($manifest.target -notin 'unified','user' -or $manifest.configuration -notin 'Debug','Release') { throw 'Unknown package.' }
 $required = @('UnifiedTuner.exe','NvpwrCtl.exe','restart-nvidia-device.ps1','collect-debug.ps1')
-if ($manifest.projectVersion -match '^(4\.3\.\d+)-') {
+if ($manifest.projectVersion -match '^(4\.[3456]\.\d+)-') {
     $version = [version]$Matches[1]
+    if ($version -ge [version]'4.6.2') { $required += 'CpuSdk.exe' }
     if ($version -ge [version]'4.3.1') {
         $required += @('test-8e9a-pcf.ps1','measure-8e9a-tpp.ps1')
     }

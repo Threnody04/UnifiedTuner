@@ -13,10 +13,24 @@
 namespace UserPower {
 namespace {
 struct GpuUse { unsigned gpu, memory; };
+struct PciInfo {
+    char legacy[16];unsigned domain,bus,device,vendorDevice,subsystem;char location[32];
+};
+static_assert(sizeof(PciInfo)==68);
 struct Nvml {
     HMODULE lib=nullptr;
     void* device=nullptr;
     bool started=false;
+    std::wstring selected;
+    static HMODULE load(){
+        if(auto sys=LoadLibraryExW(L"nvml.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32))return sys;
+        // Older NVSMI packages install under Program Files. Never search the application directory or PATH.
+        wchar_t folder[MAX_PATH]{};DWORD bytes=sizeof(folder);
+        if(RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",L"ProgramFilesDir",
+            RRF_RT_REG_SZ,nullptr,folder,&bytes)!=ERROR_SUCCESS || !folder[0])return nullptr;
+        const auto path=std::wstring(folder)+L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+        return LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
 
     template<typename... A> int call(const char* name,A... args) const {
         if(!lib) return -1;
@@ -31,6 +45,23 @@ struct Nvml {
         unsigned v=NA;
         return device && !call(name,device,&v) ? v : NA;
     }
+    unsigned field(unsigned id) const {
+        FieldValue f{};f.id=id;
+        if(!device || call("nvmlDeviceGetFieldValues",device,1,&f))return NA;
+        return f.wattsMw(id);
+    }
+    static bool unavailable(int rc){return rc==3 || rc==-1;}
+    unsigned getLimit(const char* name,unsigned id,int& rc) const {
+        unsigned v=NA;
+        rc=device?call(name,device,&v):-1;
+        return rc==0?v:unavailable(rc)?field(id):NA;
+    }
+    bool limits(unsigned& lo,unsigned& hi,int& rc) const {
+        rc=device?call("nvmlDeviceGetPowerManagementLimitConstraints",device,&lo,&hi):-1;
+        if(unavailable(rc)){lo=field(187);hi=field(188);}
+        else if(rc)return false;
+        return lo && lo<=hi && hi!=NA;
+    }
     void stop() {
         if(started) call("nvmlShutdown");
         if(lib) FreeLibrary(lib);
@@ -38,51 +69,80 @@ struct Nvml {
     }
     bool connect(Reading& r) {
         if(!started) {
-            if(!lib) lib=LoadLibraryExW(L"nvml.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if(!lib)lib=load();
             started=call("nvmlInit_v2")==0;
         }
         device=nullptr;
         unsigned count=0;
-        if(!started || call("nvmlDeviceGetCount_v2",&count)!=0 || count!=1 ||
-            call("nvmlDeviceGetHandleByIndex_v2",0u,&device)!=0 || !device) {
-            device=nullptr;
-            r.nvStatus=L"NVML unavailable or NVIDIA device count != 1";
+        if(!started || call("nvmlDeviceGetCount_v2",&count)!=0 || !count || count>128){
+            r.nvStatus=L"NVML unavailable or no NVIDIA GPU";
             return false;
         }
-        char name[128]{}, driver[96]{};
-        if(!call("nvmlSystemGetDriverVersion",driver,unsigned(sizeof(driver)))) r.driver.assign(driver,driver+strlen(driver));
-        if(call("nvmlDeviceGetName",device,name,unsigned(sizeof(name))) || !name[0]) {
-            device=nullptr;
-            r.nvStatus=L"GPU identity unavailable";
+        char driver[96]{};
+        if(!call("nvmlSystemGetDriverVersion",driver,unsigned(sizeof(driver))) && !driver[95])
+            r.driver.assign(driver,driver+strlen(driver));
+        std::vector<void*> handles(count);
+        for(unsigned index=0;index<count;index++){
+            Adapter a;a.index=index;
+            void* h=nullptr;
+            if(!call("nvmlDeviceGetHandleByIndex_v2",index,&h) && h){
+                char name[128]{},uuid[128]{};
+                if(!call("nvmlDeviceGetName",h,name,unsigned(sizeof(name))) && name[0] && !name[127]){
+                    a.name.assign(name,name+strlen(name));handles[index]=h;
+                    if(!call("nvmlDeviceGetUUID",h,uuid,unsigned(sizeof(uuid))) && uuid[0] && !uuid[127])
+                        a.uuid.assign(uuid,uuid+strlen(uuid));
+                }
+            }
+            r.adapters.push_back(a);
+        }
+        const unsigned pick=resolveAdapter(r.adapters,selected);
+        if(pick==NA || !handles[pick]){
+            r.nvStatus=selected.empty()?L"Choose an NVIDIA GPU":L"Selected GPU unavailable. Select again.";
             return false;
         }
-        r.gpu.assign(name,name+strlen(name));
-        char uuid[128]{};
-        if(!call("nvmlDeviceGetUUID",device,uuid,unsigned(sizeof(uuid))) && uuid[0])
-            r.identity=r.driver+L"/"+std::wstring(uuid,uuid+strlen(uuid));
+        r.adapter=pick;
+        const auto& current=r.adapters[pick];
+        device=handles[pick];r.gpu=current.name;
+        if(!current.uuid.empty() && !r.driver.empty()){
+            selected=current.uuid;
+            r.identity=r.driver+L"/"+current.uuid;
+        }
+        PciInfo pci{};
+        if(call("nvmlDeviceGetPciInfo_v3",device,&pci)==0){
+            r.pciDevice=pci.vendorDevice;r.pciSubsystem=pci.subsystem;
+        }
+        char bios[128]{};
+        if(!call("nvmlDeviceGetVbiosVersion",device,bios,unsigned(sizeof(bios))) && bios[0] && !bios[127])
+            r.vbios.assign(bios,bios+strlen(bios));
         unsigned low=0,high=0;
-        int rc=call("nvmlDeviceGetPowerManagementLimitConstraints",device,&low,&high);
-        if(!rc) { r.minMw=low; r.maxMw=high; }
-        r.defaultMw=read("nvmlDeviceGetPowerManagementDefaultLimit");
+        int rc=0,def=0,query=0;
+        if(limits(low,high,rc)) { r.minMw=low; r.maxMw=high; }
+        r.defaultMw=getLimit("nvmlDeviceGetPowerManagementDefaultLimit",189,def);
         r.setter=GetProcAddress(lib,"nvmlDeviceSetPowerManagementLimit")!=nullptr;
-        unsigned request=NA;
-        int query=call("nvmlDeviceGetPowerManagementLimit",device,&request);
-        if(!query) r.request=request;
-        r.nvStatus=L"NVML  range rc="+std::to_wstring(rc)+L"   request rc="+std::to_wstring(query);
+        // 192 reports the client request. 190 is the enforced limit and cannot be restored as a request.
+        r.request=getLimit("nvmlDeviceGetPowerManagementLimit",192,query);
+        r.nvStatus=L"NVML  range rc="+std::to_wstring(rc)+L"   default rc="+std::to_wstring(def)+L"   request rc="+std::to_wstring(query);
+        if(rc && r.maxMw!=NA)r.nvStatus+=L"  [187/188]";
+        if(def && r.defaultMw!=NA)r.nvStatus+=L"  [189]";
+        if(query && r.request!=NA)r.nvStatus+=L"  [192]";
         return true;
     }
 };
 Nvml nv;
 
-bool hpBoard() {
-    auto matches=[](const wchar_t* field,const wchar_t* expected) {
-        wchar_t text[128]{};
-        DWORD bytes=sizeof(text);
-        return RegGetValueW(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\BIOS",
-            field,RRF_RT_REG_SZ,nullptr,text,&bytes)==ERROR_SUCCESS && !_wcsicmp(text,expected);
+static Host readHost(){
+    auto field=[](const wchar_t* name)->std::wstring{
+        wchar_t buf[256]{};DWORD bytes=sizeof(buf);
+        if(RegGetValueW(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\BIOS",
+            name,RRF_RT_REG_SZ,nullptr,buf,&bytes)!=ERROR_SUCCESS)return {};
+        std::wstring value=buf;
+        auto start=value.find_first_not_of(L" \t\r\n");
+        if(start==std::wstring::npos)return {};
+        return value.substr(start,value.find_last_not_of(L" \t\r\n")-start+1);
     };
-    return matches(L"SystemManufacturer",L"HP") && matches(L"BaseBoardProduct",L"8E9A");
+    return {field(L"SystemManufacturer"),field(L"BaseBoardProduct"),field(L"BIOSVersion")};
 }
+bool hpBoard(){return readHost().omen();}
 
 HRESULT putBytes(IWbemClassObject* obj,const wchar_t* key,const BYTE (&data)[4]) {
     CComVariant v;
@@ -178,6 +238,17 @@ bool onAC() {
 }
 }
 
+std::wstring ProcessorName(){
+    wchar_t buf[192]{}; DWORD n=sizeof(buf);
+    if(RegGetValueW(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+       L"ProcessorNameString",RRF_RT_REG_SZ,nullptr,buf,&n)!=ERROR_SUCCESS)return {};
+    return buf;
+}
+bool CpuModelSupported(){
+    const auto host=readHost();
+    return host.omen() && !_wcsicmp(host.bios.c_str(),L"F.06") &&
+           ProcessorName()==L"Intel(R) Core(TM) Ultra 9 290HX Plus";
+}
 bool sameLimits(const Reading& r) {
     unsigned lo=0,hi=0;
     return nv.device && !nv.call("nvmlDeviceGetPowerManagementLimitConstraints",nv.device,&lo,&hi) &&
@@ -191,7 +262,11 @@ void Sample(Reading& r) {
     unsigned temp=0;
     r.utilization=nv.device && !nv.call("nvmlDeviceGetUtilizationRates",nv.device,&use)?use.gpu:NA;
     r.temperature=nv.device && !nv.call("nvmlDeviceGetTemperature",nv.device,0u,&temp)?temp:NA;
-    r.events=nv.device && !nv.call("nvmlDeviceGetCurrentClocksEventReasons",nv.device,&r.reasons);
+    int events=nv.device?nv.call("nvmlDeviceGetCurrentClocksEventReasons",nv.device,&r.reasons):-1;
+    if(nv.device && Nvml::unavailable(events) && !r.omenGpu())
+        events=nv.call("nvmlDeviceGetCurrentClocksThrottleReasons",nv.device,&r.reasons);
+    r.events=events==0;
+    if(nv.device && !r.omenGpu() && r.enforced==NA)r.enforced=nv.field(190);
 }
 void SampleClocks(Reading& r) {
     unsigned mhz=0;
@@ -201,11 +276,13 @@ void SampleClocks(Reading& r) {
     r.graphicsMHz=clock(0);
     r.memoryMHz=clock(2);
     r.fanPct=nv.read("nvmlDeviceGetFanSpeed");
-    r.request=nv.read("nvmlDeviceGetPowerManagementLimit");
+    int rc=0;
+    r.request=nv.getLimit("nvmlDeviceGetPowerManagementLimit",192,rc);
 }
 Reading Probe() {
     Reading r;
-    if(nv.connect(r) && hpBoard() && r.gpu.find(L"RTX 5090 Laptop")!=std::wstring::npos) {
+    r.host=readHost();
+    if(nv.connect(r) && r.omenGpu() && !r.identity.empty()) {
         HpProfile profile{};
         bool attempted=false;
         HRESULT hr=hp(profile,attempted);
@@ -221,9 +298,16 @@ Reading Probe() {
     Sample(r);
     return r;
 }
+bool ChooseAdapter(const Reading& displayed,unsigned index){
+    if(index>=displayed.adapters.size())return false;
+    const auto& id=displayed.adapters[index].uuid;
+    if(id.empty() || resolveAdapter(displayed.adapters,id)!=index)return false;
+    nv.selected=id;nv.device=nullptr;
+    return true;
+}
 void Shutdown() { nv.stop(); }
 
-bool Change(Session& session,const Reading& displayed,Target t,std::wstring& message) {
+bool Change(Session& session,const Reading& displayed,Target t,std::wstring& message,bool restoring) {
     return RunChange(session,displayed,t,message,Probe,[](Target target,Target before) {
         if(target.path==Path::HP) {
             bool attempted=false;
@@ -233,6 +317,6 @@ bool Change(Session& session,const Reading& displayed,Target t,std::wstring& mes
         }
         if(!onAC()) return WriteOutcome{false,int(E_ABORT)};
         return WriteOutcome{true,nv.call("nvmlDeviceSetPowerManagementLimit",nv.device,target.value)};
-    },[] { Sleep(150); });
+    },[] { Sleep(150); },restoring);
 }
 }

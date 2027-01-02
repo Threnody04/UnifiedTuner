@@ -36,6 +36,9 @@ struct Profile {
     wchar_t key[192];
     unsigned count;
     int uv[255],offset[255];
+    // Keep the existing binary layout. Formats 4 and 5 store NVML instead of PCF.
+    bool nvml()const{return format==4 || format==5;}
+    bool curve()const{return format==2 || format==4;}
 };
 static constexpr auto profileKey=L"Software\\UnifiedTuner\\Profiles";
 static Profile preview{};
@@ -45,7 +48,7 @@ static void readSlot(){
     preview={};
     slotFound=RegGetValueW(HKEY_CURRENT_USER,profileKey,(L"Slot"+to_wstring(slot)).c_str(),
         RRF_RT_REG_BINARY,nullptr,&preview,&bytes)==ERROR_SUCCESS && bytes==sizeof(preview) &&
-        preview.format>=1 && preview.format<=3 && !preview.key[191] && preview.count<=255;
+        preview.format>=1 && preview.format<=5 && !preview.key[191] && preview.count<=255;
 }
 static bool confirming=false;
 struct Confirm {
@@ -66,13 +69,13 @@ static void modeLabels();
 static void caption(){
     const wchar_t* names[]={
         PowerView::tr(L"Power",L"功耗",L"Мощность"),PowerView::tr(L"Offsets",L"频率偏移",L"Частоты"),
-        PowerView::tr(L"GPU curve",L"GPU 曲线",L"Кривая GPU"),PowerView::tr(L"Monitor",L"实时监控",L"Мониторинг"),
+        PowerView::tr(L"CPU",L"CPU 调节",L"CPU"),PowerView::tr(L"Monitor",L"实时监控",L"Мониторинг"),
         PowerView::tr(L"Profiles",L"方案管理",L"Профили"),PowerView::tr(L"Diagnostics",L"系统诊断",L"Диагностика")};
     for(int i=0;i<6;i++)SetWindowTextW(g_nav[i],names[i]);
-    SetWindowTextW(g_guardTitle,txt(L"自动恢复 175 W",L"Auto restore to 175 W"));
+    SetWindowTextW(g_guardTitle,txt(L"自动恢复默认",L"Auto restore defaults"));
     SetWindowTextW(g_guardLabel[0],txt(L"定时恢复     0–240 分钟",L"Timer     0–240 min"));
     SetWindowTextW(g_guardLabel[1],txt(L"温度回退     50–95 °C",L"Temperature     50–95 °C"));
-    SetWindowTextW(g_guardHelp,txt(L"填 0 关闭对应条件。基础保护仍然有效。",L"Zero disables one condition. Driver, power and hardware checks stay active."));
+    SetWindowTextW(g_guardHelp,txt(L"填 0 关闭对应条件。驱动热限频仍会触发回退。",L"Zero disables one condition. Driver, power and hardware checks stay active."));
     SetWindowTextW(g_sampleTitle,txt(L"负载状态",L"Load status"));
     SetWindowTextW(g_advanced,txt(L"高级偏移与比例",L"Advanced controls"));
     SetWindowTextW(g_discard,txt(L"丢弃草稿",L"Discard edits"));
@@ -87,6 +90,16 @@ static bool confirmExit(HWND h){
 static void show(int id,const wstring& s){SetWindowTextW(controls[id],s.c_str());}
 static void status(const wstring& s){show(9,s);}
 static wstring num(unsigned n,const wchar_t* suffix=L""){return n==NA?L"—":to_wstring(n)+suffix;}
+struct Frame {
+    unsigned long long ms;
+    unsigned watts,cap,request,pcf,f7,total,temp,busyPct,core,mem,fan,goal,fps,frameUs;
+    Cpu::Sample cpu;
+    unsigned asked1,asked2,asked4,askedIcc;
+};
+static std::deque<Frame> history;
+static wstring historyId;
+#include "monitor.h"
+
 static bool identityOK(){
     return uncertain.points.empty() && !identity.empty() && identity==live.identity && (!hasCurve() || (identity==ownerId &&
         last.control==table.control && last.sameShape(table)));
@@ -109,6 +122,7 @@ static const wchar_t* tuningBlock(const UserPower::Reading& r,const Pcf::View& v
         return txt(L"功耗切换中，请等待读数稳定。",L"Wait for the power transition to finish.");
     if(v.state==Pcf::Unverified)return txt(L"恢复尚未确认，请在功耗页核验。",L"Check recovery on the Power page.");
     if(g_legacyMode && !curve)return nullptr;
+    if(!r.single())return txt(L"多卡模式只支持 NVML 功耗和监控。",L"Multiple GPUs support NVML power and monitoring only.");
     if(r.identity.empty() || (g_curveMode && !identityOK()))
         return txt(L"设备或曲线快照已变化，请重读设备。",L"GPU or curve changed. Reload device values.");
     if(curve && (!g_curveMode || !table.editable || !Pcf::supported(r) || !identityOK() || Curve::conflicts()))
@@ -121,9 +135,12 @@ static const wchar_t* tuningBlock(const UserPower::Reading& r,const Pcf::View& v
             const Pcf::Guard::Monitor monitor{};
             return !monitor.hardFault(goal,mw) && goal-mw<=Pcf::Guard::Monitor::tolerance;
         };
-        if(!Pcf::inRangeMw(r,goal) || v.reason!=Pcf::None || v.total!=315000 ||
+        if((v.platformTarget && (!Pcf::validPlatformTarget(v.platformTarget) || !r.platformBios())) ||
+           v.total!=(v.platformTarget?v.platformTarget:Pcf::platformBase))
+            return txt(L"等待平台读回与 TPP 目标一致。",L"Waiting for the platform to match its TPP target.");
+        if(!Pcf::inRangeMw(r,goal) || v.reason!=Pcf::None ||
             !stable(r.enforced) || !stable(v.pcf) || !stable(v.f7) ||
-            (Pcf::options.celsius && r.temperature>=Pcf::options.celsius))
+            Pcf::options.temperatureReached(r.temperature))
             return txt(L"等待执行上限、PCF 与 F7 读数稳定。",L"Waiting for consistent limit, PCF and F7 readings.");
     }
     if(curve || v.state==Pcf::Active || (Pcf::supported(r) && r.enforced!=175000)){
@@ -141,17 +158,20 @@ struct TuningReview {
     const bool mode=g_curveMode;
     wstring description() const {
         if(g_legacyMode)return {};
-        return txt(L"执行上限  ",L"Active limit  ")+UiWatts(before.enforced)+
+        const auto tpp=power.state==Pcf::Active && power.platformTarget?
+            L"TPP "+UiWatts(power.platformTarget)+L"    /    ":wstring{};
+        return tpp+txt(L"执行上限  ",L"Active limit  ")+UiWatts(before.enforced)+
             txt(L"   ·   本次不调整功耗\n\n",L"   ·   Power unchanged by this action\n\n");
     }
     bool matches(const UserPower::Reading& r,const Pcf::View& v,bool curve)const{
-        if(mode!=g_curveMode || power.state!=v.state || power.target()!=v.target() ||
+        if(mode!=g_curveMode || power.state!=v.state || power.target()!=v.target() || power.platformTarget!=v.platformTarget ||
            tuningBlock(r,v,curve))return false;
-        return g_legacyMode || (before.identity==r.identity && before.minMw==r.minMw && before.maxMw==r.maxMw &&
+        return g_legacyMode || (before.sameDevice(r) && before.minMw==r.minMw && before.maxMw==r.maxMw &&
             (power.state==Pcf::Active || before.enforced==r.enforced));
     }
-    bool recheck(bool curve) const {
+    bool recheck(bool curve,unsigned platform=0,unsigned gpu=0,Pcf::LimitsOption limits={}) const {
         const auto r=g_legacyMode?live:UserPower::Probe();
+        if(platform && (!Pcf::platformReady(r,platform,gpu) || limits.temperatureReached(r.temperature)))return false;
         Pcf::View current=guard;
         if(current.state==Pcf::Active && !Pcf::activeSnapshot(r,power.target(),current))return false;
         return matches(r,current,curve);
@@ -205,7 +225,7 @@ static void updatePoint(){
 }
 static void loadCurve(){
     identity=live.identity;
-    Curve::read(table);
+    if(live.needsPicker())table={};else Curve::read(table);
     linked=table.grouped();
     if(hasCurve() && ownerId==identity && table.editable && table.sameShape(original)){
         if(table.control==original.control){original={};last={};uncertain={};ownerId.clear();}
@@ -232,7 +252,9 @@ static void hint(){
                 txt(L"输入偏移或拖动绿线即更新草稿。Shift 微调，← → 选点。",L"Drag the green line, Shift for fine steps. Arrows select points.")));
         }
     }else if(page==0)status(txt(L"载入只更新草稿。检查调节模式后，点击右上角「应用全部」。",L"Loading only updates drafts. Check the mode, then use Apply all."));
-    else status(txt(L"最近 120 个样本。导出最多 3600 个样本，空白表示无法读取。",L"Last 120 samples shown. Export up to 3600 samples. Blanks mean unavailable."));
+    else if(Monitor::mode==5)status(txt(L"显示上次读取的配置    ·    不包含待应用草稿    ·    点击「刷新」更新",L"Last settings read, excluding drafts. Use Refresh to update."));
+    else status(Monitor::mode==4?txt(L"—  暂无读数     ·     配置与请求仅供对照     ·     TPP 为平台预算     ·     帧率需启动 RTSS",L"— unavailable   /   Settings and requests are references   /   TPP is a budget   /   FPS requires RTSS"):
+        txt(L"最近 120 个样本    ·    CSV 最多 3600 条    ·    缺失读数留空    ·    帧率需启动 RTSS",L"Last 120 samples   /   CSV up to 3600   /   Gaps indicate missing readings   /   FPS requires RTSS"));
 }
 static void modeLabels(){
     if(g_curveToggle){
@@ -282,19 +304,23 @@ static void saveOrLoad(bool save,bool (*store)(const Profile&)=storeProfile){
     if(profileBlock() || confirming || (save && invalidPoint))return;
     auto valid=[&](){
         auto in=[](NvapiTuneRange r,long v){return !r.Supported?v==0:v>=r.Min && v<=r.Max;};
-        return p.watts>=150000 && p.watts<=250000 && p.watts%100==0 && Pcf::LimitsOption{p.minutes,p.celsius}.valid() &&
+        return p.watts>=Pcf::floorW*1000 && p.watts<=250000 && p.watts%100==0 && Pcf::LimitsOption{p.minutes,p.celsius}.valid() &&
             in(g_tuner.CoreMHz,p.core) && in(g_tuner.MemoryMHz,p.mem);
     };
     if(save){
         Pcf::LimitsOption limits{};
-        if(!PowerView::readGuards(limits) ||
+        if((!g_direct && !PowerView::readGuards(limits)) ||
            (g_tuner.CoreMHz.Supported && !ReadEditLong(g_tuneEdit[0],p.core)) ||
            (g_tuner.MemoryMHz.Supported && !ReadEditLong(g_tuneEdit[1],p.mem))){
             status(txt(L"请检查回退条件和偏移输入。",L"Check guard settings and offsets."));return;
         }
-        p.watts=PowerView::targetMw(g_wEdit);p.minutes=limits.minutes;p.celsius=limits.celsius;
+        p.watts=PowerView::targetMw(g_direct?g_nvEdit:g_wEdit);p.minutes=limits.minutes;p.celsius=limits.celsius;
+        if(g_direct && (!live.hasNvmlRange() || !live.requestKnown() || p.watts<live.minMw ||
+            p.watts>live.maxMw || p.watts>live.nvmlCeilingMw())){
+            status(txt(L"NVML 请求不可用或超出当前范围。",L"NVML unavailable or outside range."));return;
+        }
         if(!valid()){status(txt(L"设置越界。",L"Invalid settings."));return;}
-        p.format=g_curveMode?2u:3u;wcscpy_s(p.key,identity.c_str());
+        p.format=(g_curveMode?2u:3u)+(g_direct?2u:0u);wcscpy_s(p.key,identity.c_str());
         p.count=unsigned(draft.size());
         for(size_t i=0;i<draft.size();i++){p.uv[i]=table.points[i].uv;p.offset[i]=draft[i];}
         status(store(p)?txt(L"已保存当前草稿，运行设置未改变。",L"Draft saved. Live settings unchanged."):
@@ -303,21 +329,33 @@ static void saveOrLoad(bool save,bool (*store)(const Profile&)=storeProfile){
     }else{
         p=preview;
         if(slotFound && identity==p.key && p.count==draft.size() && valid()){
+            auto nv=std::find(PowerView::options.begin(),PowerView::options.end(),PowerView::direct);
+            if(p.nvml() && (PowerView::busy() || nv==PowerView::options.end() || !live.hasNvmlRange() ||
+                !live.requestKnown() || p.minutes || p.celsius || p.watts<live.minMw || p.watts>live.maxMw ||
+                p.watts>live.nvmlCeilingMw() || (PowerView::session.pending() &&
+                PowerView::session.original.path!=UserPower::Path::NVML))){
+                status(txt(L"NVML 方案与当前设备范围或会话不兼容。",L"NVML profile incompatible with current limits or session."));return;
+            }
             auto next=draft;
             for(unsigned i=0;i<p.count;i++){
                 if(table.points[i].uv!=p.uv[i]){status(L"V/F mismatch");return;}
                 next[i]=p.offset[i];
             }
             if(!next.empty() && !table.accepts(next)){status(L"V/F range");return;}
-            if(p.format!=1 && (p.format==2)!=g_curveMode){
+            if(p.format!=1 && p.curve()!=g_curveMode){
                 if(hasCurve() || Curve::conflicts() || g_restoreOffsets || next.empty()){
                     status(txt(L"请先恢复已应用的调节，核对模式后再载入。",L"Restore active tuning and check the mode first."));return;
                 }
                 switchMode();
-                if((p.format==2)!=g_curveMode)return;
+                if(p.curve()!=g_curveMode)return;
             }
             draft.swap(next);checkpoint(next);updatePoint();
-            if(Pcf::supported(live)){
+            if(p.nvml()){
+                SendMessageW(g_combo,CB_SETCURSEL,WPARAM(nv-PowerView::options.begin()),0);
+                SetWindowTextW(g_nvEdit,PowerView::digits(p.watts).c_str());
+                PowerView::selection();
+            }else if(Pcf::supported(live)){
+                if(!PowerView::busy())SetWindowTextW(g_platformEdit,L"315");
                 SetWindowTextW(g_wEdit,PowerView::digits(p.watts).c_str());
                 SetEditLong(g_guardEdit[0],p.minutes);SetEditLong(g_guardEdit[1],p.celsius);
                 if(!PowerView::options.empty() && PowerView::options.front()==PowerView::custom){
@@ -327,7 +365,8 @@ static void saveOrLoad(bool save,bool (*store)(const Profile&)=storeProfile){
             if(OffsetEditable(0))SetEditLong(g_tuneEdit[0],p.core);
             if(g_tuner.MemoryMHz.Supported)SetEditLong(g_tuneEdit[1],p.mem);
             TuningFeedback();UpdateApplyAll();
-            if(PowerView::deferredPcf())status(txt(L"已载入草稿。当前功耗与回退条件保持不变，新功耗需恢复后再应用。",L"Draft loaded. Power and guards stay active until release and reapply."));
+            if(p.nvml())status(txt(L"NVML 草稿已载入，未写入显卡。",L"NVML draft loaded. No hardware changes."));
+            else if(PowerView::deferredPcf())status(txt(L"已载入草稿，当前功耗不变。要切换功耗，请恢复默认后重新载入方案。",L"Draft loaded. To change power, restore defaults and reload the slot."));
             else if(PowerView::session.pending())status(txt(L"已载入草稿，当前功耗方式不变。PCF 设置仅供下次选择。",L"Draft loaded. Current power method unchanged. PCF values are staged."));
             else status(g_curveMode?txt(L"已载入曲线及其他草稿，跳过锁定的核心偏移。",L"Draft loaded. Locked core offset skipped."):
                 txt(L"仅载入草稿。应用曲线需先开启曲线模式。",L"Draft loaded. Enable curve mode to apply the curve."));return;
@@ -351,12 +390,6 @@ static bool writeCurve(wstring& err){
     if(draft==original.offsets()){original={};last={};ownerId.clear();}
     updatePoint();return true;
 }
-struct Frame {
-    unsigned long long ms;
-    unsigned watts,cap,request,pcf,f7,total,temp,busyPct,core,mem,fan,goal,fps,frameUs;
-};
-static std::deque<Frame> history;
-static wstring historyId;
 static void csv(bool vf=false){
     wchar_t path[MAX_PATH]=L"UnifiedTuner.csv";
     if(vf)wcscpy_s(path,L"UnifiedTuner-VF.csv");
@@ -376,10 +409,10 @@ static void csv(bool vf=false){
         }
         f.close();status(f?txt(L"曲线已导出。",L"Curve exported."):L"CSV error");return;
     }
-    f<<"elapsed_ms,draw_mW,enforced_mW,request_mW,pcf_mW,f7_mW,platform_mW,temp_C,use_pct,core_MHz,memory_MHz,fan_pct,goal_mW,fps,frametime_us\n";
+    f<<"elapsed_ms,draw_mW,enforced_mW,request_mW,pcf_mW,f7_mW,platform_mW,temp_C,use_pct,core_MHz,memory_MHz,fan_pct,goal_mW,fps,frametime_us,cpu_package_mW,cpu_use_pct,cpu_os_MHz,cpu_temp_C,pl1_W,pl2_W,cpu_thermal,cpu_power_limit,cpu_edp,cpu_throttle_pct,cpu_gpu_est_mW,pl1_request_W,pl2_request_W,pl4_request_W,iccmax_request_A\n";
     for(const auto& s:history){
         f<<s.ms-history.front().ms;
-        for(auto n:{s.watts,s.cap,s.request,s.pcf,s.f7,s.total,s.temp,s.busyPct,s.core,s.mem,s.fan,s.goal,s.fps,s.frameUs}){
+        for(auto n:{s.watts,s.cap,s.request,s.pcf,s.f7,s.total,s.temp,s.busyPct,s.core,s.mem,s.fan,s.goal,s.fps,s.frameUs,s.cpu.package,s.cpu.usage,s.cpu.mhz,s.cpu.temp,s.cpu.pl1,s.cpu.pl2,s.cpu.thermal,s.cpu.power,s.cpu.edp,s.cpu.throttle,s.cpu.sum(s.watts),s.asked1,s.asked2,s.asked4,s.askedIcc}){
             f<<',';if(n!=NA)f<<n;
         }
         f<<"\n";
@@ -387,10 +420,10 @@ static void csv(bool vf=false){
     f.close();status(f?txt(L"已导出 CSV。",L"CSV exported."):L"CSV error");
 }
 static void record(){
-    if(!win)return;
+    if(g_legacyMode && !win)return;
     if(g_legacyMode){clearOsd();show(55,L"RTSS   OFF");if(hud){DestroyWindow(hud);hud=nullptr;}ShowWindow(win,SW_HIDE);return;}
     auto r=live;
-    if(IsIconic(owner) && !busy())UserPower::Sample(r);
+    if(IsIconic(GetParent(g_nav[0])) && !busy())UserPower::Sample(r);
     UserPower::SampleClocks(r);
     if(historyId!=r.identity){history.clear();historyId=r.identity;}
     Rtss::Rate rate;
@@ -406,9 +439,12 @@ static void record(){
     const auto now=GetTickCount64();
     if(!history.empty() && now-history.back().ms<500)history.pop_back();
     history.push_back({now,r.draw,r.enforced,r.request,guard.pcf,guard.f7,guard.total,
-        r.temperature,r.utilization,r.graphicsMHz,r.memoryMHz,r.fanPct,guard.state==Pcf::Active?guard.target():NA,rate.fps,rate.us});
+        r.temperature,r.utilization,r.graphicsMHz,r.memoryMHz,r.fanPct,guard.state==Pcf::Active?guard.target():NA,rate.fps,rate.us,Cpu::live,
+        CpuUi::submitted?CpuUi::last.sustained:NA,CpuUi::submitted?CpuUi::last.burst:NA,
+        CpuUi::submitted && CpuUi::last.peak?CpuUi::last.peak:NA,CpuUi::submitted?CpuUi::last.amps:NA});
     if(history.size()>3600)history.pop_front();
-    auto line=L"GPU  "+num(r.graphicsMHz,L" MHz")+L"      VRAM  "+num(r.memoryMHz,L" MHz")+L"      "+
+    if(!win)return;
+    auto line=L"CPU  "+CpuUi::watts(Cpu::live.package)+L"    GPU  "+num(r.graphicsMHz,L" MHz")+L"      VRAM  "+num(r.memoryMHz,L" MHz")+L"      "+
         num(r.utilization,L"%")+L"      "+num(r.temperature,L" °C")+L"      "+UiWatts(r.draw)+L"      FAN  "+num(r.fanPct,L"%");
     if(hud)SetWindowTextW(hud,line.c_str());
     const wchar_t* titles[]={txt(L"核心频率",L"GPU clock"),txt(L"显存频率",L"VRAM"),txt(L"利用率",L"Usage"),
@@ -418,38 +454,31 @@ static void record(){
     for(int i=0;i<6;i++){
         show(60+i,titles[i]);show(66+i,values[i]);
     }
-    auto optional=[](unsigned mw){return mw==NA?wstring(L"—"):UiWatts(mw);};
-    if(page==0 && guard.state==Pcf::Active)
+
+    if(page==0 && guard.state==Pcf::Active && guard.platformTarget)
+        show(6,PowerView::status()+L"   /   GPU "+PowerView::digits(guard.target())+txt(L" W  ·  整机试验不写入方案",L" W  ·  TPP not saved in profiles"));
+    else if(page==0 && guard.state==Pcf::Active)
         show(6,txt(L"生效中    /    ",L"Active    /    ")+PowerView::digits(guard.target())+L" W     ·     "+
             PowerView::activeGuards()+txt(L"     ·     载入只更新草稿",L"     ·     Load edits drafts only"));
-    else if(page==0)show(6,txt(L"本机方案    /    PCF、核心与显存偏移、GPU 曲线。高级偏移及其他功耗模式不保存。",L"Local profiles   /   PCF, core, VRAM and V/F. Excludes advanced offsets and other power modes."));
+    else if(page==0)show(6,txt(L"本机方案    /    PCF 或 NVML、核心与显存偏移、GPU 曲线。整机试验不保存。",L"Local profiles   /   PCF or NVML, core, VRAM and V/F. TPP excluded."));
     else if(page==1)curveHelp();
-    else show(6,L"PCF   "+optional(guard.pcf)+L"      F7   "+optional(guard.f7)+L"      TPP   "+optional(guard.total)+
-        txt(L"      NVML 请求   ",L"      NVML request   ")+optional(r.request)+txt(L"      风扇   ",L"      Fan   ")+num(r.fanPct,L"%"));
-    if(page==2){
-        unsigned peak=0,n=0;unsigned long long sum=0;
-        for(const auto& x:history)if(x.watts!=NA){
-            peak=(std::max)(peak,x.watts);sum+=x.watts;++n;
-        }
-        show(51,txt(L"样本  ",L"Samples  ")+to_wstring(n)+txt(L"     平均  ",L"     Mean  ")+UiWatts(n?unsigned(sum/n):NA)
-            +txt(L"     峰值  ",L"     Peak  ")+UiWatts(n?peak:NA)+L"    "+num(rate.fps,L" FPS")+L"    "+num(rate.us,L" µs"));
-        InvalidateRect(win,nullptr,FALSE);
-    }
+    else InvalidateRect(win,nullptr,FALSE);
 }
 static void toggleHud(){
     if(hud){DestroyWindow(hud);hud=nullptr;show(54,txt(L"开启桌面悬浮窗",L"Show desktop overlay"));return;}
     RECT area{};SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);
     hud=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_LAYERED,
-        L"STATIC",L"",WS_POPUP|SS_CENTER|SS_CENTERIMAGE,area.right-UiScale(626),area.top+UiScale(12),
-        UiScale(610),UiScale(30),nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        L"STATIC",L"",WS_POPUP|SS_CENTER|SS_CENTERIMAGE,area.right-UiScale(755),area.top+UiScale(12),
+        UiScale(739),UiScale(30),nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     if(hud){SetLayeredWindowAttributes(hud,0,226,LWA_ALPHA);UiFont(hud,g_uiCaptionFont);ShowWindow(hud,SW_SHOWNOACTIVATE);show(54,txt(L"关闭桌面悬浮窗",L"Hide desktop overlay"));record();}
 }
 static void draw(HDC dc){
     RECT rc{};GetClientRect(win,&rc);
     FillRect(dc,&rc,g_uiCard);
     const int saved=SaveDC(dc);
-    SetWindowOrgEx(dc,0,UiScale(55),nullptr);
     SetBkMode(dc,TRANSPARENT);
+    if(page==2){Monitor::paint(dc);RestoreDC(dc,saved);return;}
+    SetWindowOrgEx(dc,0,UiScale(55),nullptr);
     auto font=SelectObject(dc,g_uiCaptionFont);
     auto line=[&](int x,int y,int a,int b,COLORREF color,int width=1){
         HPEN pen=CreatePen(PS_SOLID,UiScale(width),color);
@@ -465,8 +494,8 @@ static void draw(HDC dc){
     line(20,479,780,479,kUiBorderSoft);
     if(page==0){
         const bool match=slotFound && identity==preview.key && draft.size()==preview.count;
-        const auto label=txt(L"方案 ",L"Slot ")+to_wstring(slot)+(slotFound && preview.format==2?txt(L"  ·  曲线",L"  ·  Curve"):
-            slotFound && preview.format==3?txt(L"  ·  偏移",L"  ·  Offsets"):L"");
+        const auto label=txt(L"方案 ",L"Slot ")+to_wstring(slot)+(slotFound && preview.curve()?txt(L"  ·  曲线",L"  ·  Curve"):
+            slotFound && (preview.format==3 || preview.format==5)?txt(L"  ·  偏移",L"  ·  Offsets"):L"");
         text(22,155,txt(L"保存内容",L"Settings"),kUiTextMuted);
         text(252,155,txt(L"当前草稿",L"Current draft"),kUiAccent);
         text(528,155,label+(match?L"":slotFound?txt(L"   ·   不匹配",L"   ·   Mismatch"):txt(L"   ·   空",L"   ·   Empty")),kUiText);
@@ -478,11 +507,15 @@ static void draw(HDC dc){
         auto guardText=[](unsigned m,unsigned t){
             return (m?to_wstring(m)+L" min":txt(L"关闭",L"Off"))+wstring(L"   /   ")+(t?to_wstring(t)+L" °C":txt(L"关闭",L"Off"));
         };
-        auto target=PowerView::targetMw(g_wEdit);
+        auto target=PowerView::targetMw(g_direct?g_nvEdit:g_wEdit);
         Pcf::LimitsOption limits{};
         const bool pcf=Pcf::supported(live);
-        row(0,txt(L"PCF 上限",L"PCF limit"),pcf && target?UiWatts(target):L"—",pcf?UiWatts(preview.watts):L"—");
-        row(1,txt(L"定时 / 温度回退",L"Time / temperature"),pcf && PowerView::readGuards(limits)?guardText(limits.minutes,limits.celsius):L"—",pcf?guardText(preview.minutes,preview.celsius):L"—");
+        auto labelPower=[&](bool nv,unsigned mw)->wstring{
+            if(!mw || (!nv && !pcf))return L"—";
+            return (nv?L"NVML  ":L"PCF  ")+UiWatts(mw);
+        };
+        row(0,txt(L"GPU 上限",L"GPU limit"),labelPower(g_direct,target),labelPower(preview.nvml(),preview.watts));
+        row(1,txt(L"定时 / 温度回退",L"Time / temperature"),!g_direct && pcf && PowerView::readGuards(limits)?guardText(limits.minutes,limits.celsius):L"—",!preview.nvml() && pcf?guardText(preview.minutes,preview.celsius):L"—");
         for(int i=0;i<2;i++){
             LONG value{};const bool enabled=IsWindowEnabled(g_tuneEdit[i]);
             row(2+i,i?txt(L"显存偏移",L"VRAM offset"):txt(L"核心偏移",L"Core offset"),
@@ -495,7 +528,7 @@ static void draw(HDC dc){
             diff?to_wstring(diff)+txt(L" 个点不同",L" different points"):txt(L"与草稿相同",L"Same as draft"));
         line(22,411,778,411,kUiBorderSoft);
     }else{
-        const int ceiling=page==1?5000:350;
+        constexpr int ceiling=5000;
         for(int i=0;i<=5;i++){
             const int y=355-i*40;
             line(69,y,765,y,kUiBorderSoft);text(21,y-9,to_wstring(ceiling*i/5),kUiTextMuted);
@@ -534,23 +567,6 @@ static void draw(HDC dc){
             }
             auto xx=x(point),yy=y(point,true);
             line(xx-4,yy,xx+5,yy,kUiWarning,6);
-        }else if(page==2){
-            auto plot=[&](unsigned Frame::*field,COLORREF color){
-                int px=-1,py=0;
-                for(size_t i=history.size()>120?history.size()-120:0;i<history.size();i++){
-                    const auto value=history[i].*field;
-                    if(value==NA){px=-1;continue;}
-                    const int scale=(std::max)(1,(std::min)(119,int(history.size())-1));
-                    int x=765-MulDiv(int(history.size()-1-i),696,scale);
-                    int y=355-MulDiv(int((std::min)(350000u,value)),200,350000);
-                    if(px>=0)line(px,py,x,y,color,2);else line(x-2,y,x+2,y,color,3);px=x;py=y;
-                }
-            };
-            plot(&Frame::cap,kUiWarning);plot(&Frame::watts,kUiAccent);
-            text(65,362,txt(L"实际功耗  W",L"Draw  W"),kUiAccent);
-            text(205,362,txt(L"执行上限  W",L"Enforced  W"),kUiWarning);
-            text(570,362,txt(L"图中采样  ",L"Samples  ")+to_wstring((std::min)(size_t(120),history.size()))+L" / 120",kUiTextDim);
-            text(22,497,txt(L"RTSS 用于游戏内显示，需单独启动。桌面悬浮窗独立运行。",L"Start RTSS separately for in-game display. The desktop overlay runs independently."),kUiTextDim);
         }
     }
     if(page==0)text(21,498,txt(L"方案",L"Slot"),kUiTextDim);
@@ -560,6 +576,9 @@ static void draw(HDC dc){
 }
 static void selectPage(unsigned n){
     page=n;
+    for(int id=60;id<=71;++id)ShowWindow(controls[id],page==2?SW_HIDE:SW_SHOWNA);
+    ShowWindow(controls[6],page==2?SW_HIDE:SW_SHOWNA);
+    if(page==2)Monitor::select(Monitor::mode);
     if(page==0)readSlot();
     for(int i=10;i<60;i++){
         if(!controls[i])continue;
@@ -589,7 +608,7 @@ static void actions(){
     EnableWindow(controls[32],!draft.empty());
     EnableWindow(controls[30],editing && (edited || invalidPoint));
     EnableWindow(controls[33],editing && !undoStack.empty());EnableWindow(controls[34],editing && !redoStack.empty());
-    if(g_page>=2 && g_page<=4)EnableWindow(g_refresh,!busy());
+    if(g_page>=3 && g_page<=4)EnableWindow(g_refresh,!busy());
 }
 static void create(){
     auto add=[](int id,int x,int y,int w,const wchar_t* s,int type=0,int h=31){
@@ -610,7 +629,7 @@ static void create(){
         UiFont(controls[66+i],g_uiStateFont);
     }
     add(6,22,108,756,L"",2,21);
-    add(9,22,535,756,L"",2,27);
+    add(9,22,540,756,L"",2,25);
     add(10,22,429,236,txt(L"编辑功耗",L"Edit power"));
     add(11,280,429,236,txt(L"编辑频率偏移",L"Edit offsets"));
     add(12,538,429,240,txt(L"查看实时监控",L"Open monitor"));
@@ -628,10 +647,12 @@ static void create(){
     modeLabels();
     for(int i=1;i<=5;i++)add(40+i,83+(i-1)*43,492,37,L"");
     add(46,395,492,180,txt(L"保存到所选方案",L"Save to slot"));add(47,590,492,188,txt(L"载入为草稿",L"Load as draft"));
-    add(51,23,391,748,L"",2);
-    add(52,21,436,164,txt(L"导出 CSV",L"Export CSV"));add(53,196,436,153,txt(L"清空历史",L"Clear history"));
-    add(55,360,436,102,L"RTSS   OFF");
-    add(54,475,436,303,txt(L"开启桌面悬浮窗",L"Show desktop overlay"));
+    for(int i=0;i<4;++i)add(Monitor::firstButton+i,12+i*124,65,116,Monitor::title(i));
+    add(Monitor::detailsButton,516,65,132,Monitor::title(4));
+    add(Monitor::snapshotButton,656,65,132,Monitor::title(5));
+    add(52,12,507,172,txt(L"导出 CSV",L"Export CSV"));add(53,194,507,160,txt(L"清空历史",L"Clear history"));
+    add(55,364,507,120,L"RTSS   OFF");
+    add(54,494,507,294,txt(L"开启桌面悬浮窗",L"Show desktop overlay"));
     changeSlot(slot);
 }
 
@@ -742,9 +763,12 @@ static void command(int id){
         if(id==30){auto before=draft;draft=table.offsets();checkpoint(before);updatePoint();hint();}
 
     }
+    if(page==2 && ((id>=Monitor::firstButton && id<Monitor::firstButton+4) || id==Monitor::detailsButton || id==Monitor::snapshotButton)){
+        Monitor::select(id==Monitor::detailsButton?4:id==Monitor::snapshotButton?5:id-Monitor::firstButton);hint();return;
+    }
     if(id==52)csv();
     if(id==53 && !history.empty() && MessageBoxW(win,txt(L"清空本次监控历史？未导出的样本将丢失。",L"Clear history? Unsaved samples will be lost."),L"Unified Tuner",MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONQUESTION)==IDOK){
-        history.clear();show(51,txt(L"已清空，等待采样…",L"Cleared. Waiting for samples…"));
+        history.clear();Cpu::peak=0;hint();
     }
     if(id==54)toggleHud();
     if(id==55){
@@ -815,7 +839,17 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     
     case WM_PRINTCLIENT:draw(reinterpret_cast<HDC>(wp));return 0;
     case WM_PAINT:{
-        PAINTSTRUCT p{};auto dc=BeginPaint(h,&p);draw(dc);EndPaint(h,&p);return 0;
+        PAINTSTRUCT p{};auto dc=BeginPaint(h,&p);
+        RECT bounds{};GetClientRect(h,&bounds);
+        HDC buffer=page==2?CreateCompatibleDC(dc):nullptr;
+        HBITMAP image=buffer?CreateCompatibleBitmap(dc,bounds.right,bounds.bottom):nullptr;
+        if(image){
+            auto previous=SelectObject(buffer,image);draw(buffer);
+            BitBlt(dc,0,0,bounds.right,bounds.bottom,buffer,0,0,SRCCOPY);
+            SelectObject(buffer,previous);DeleteObject(image);
+        }else draw(dc);
+        if(buffer)DeleteDC(buffer);
+        EndPaint(h,&p);return 0;
     }
     case WM_ERASEBKGND:return TRUE;
     }
@@ -851,7 +885,6 @@ static void reflow(){
     selectPage(page);record();actions();UiLayout(owner);
 }
 static void tick(){
-    if(!win)return;
-    record();if(IsWindowVisible(win))actions();
+    record();if(win && IsWindowVisible(win))actions();
 }
 }

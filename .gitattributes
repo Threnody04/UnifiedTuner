@@ -1,0 +1,10 @@
+# Machine-specific research scripts compare original file bytes.
+*.ps1 -text
+*.ico binary
+*.png binary
+*.svg text eol=lf
+*.md text eol=lf
+*.cpp text eol=crlf
+*.h text eol=crlf
+*.c text eol=crlf
+*.vcxproj text eol=crlf

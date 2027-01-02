@@ -1,5 +1,7 @@
 # Unified Tuner 多版本驱动编译指南
 
+4.6.2 构建时使用 Windows .NET Framework 4.8 的 x64 csc.exe 编译 app/CpuSdk.cs 并运行 --selftest。构建机无需安装 XTU。发布必须随附 CpuSdk.exe。适配机可在管理员 Windows PowerShell 运行 tools/test-cpu-sdk.ps1 枚举 XTU 并查询 HP GetPowerData，结果在 artifacts/tests/cpu-sdk/probe.txt。先保存 XTU 工作并退出客户端，保留服务运行。诊断不请求功耗或重启。
+
 4.3 默认启动用户态。GUI 编译需在 Visual Studio 的 C++ 桌面开发组件中安装 x64 ATL。默认模式和旧版模式共用同一 EXE。详见 [使用说明](START-4.0.zh-CN.md)。
 
 运行 `.\tests\test-user-power.ps1` 验证功耗范围、供电检查、恢复与设备切换。添加 `-ReadOnlyProbe` 会读取 NVML 与匹配机型的 HP WMI。模拟测试和只读探测都不调用设置命令。

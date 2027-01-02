@@ -16,6 +16,7 @@
     <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>Comctl32.lib;Advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies><UACExecutionLevel>RequireAdministrator</UACExecutionLevel></Link>
   </ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="main.cpp"/><ClCompile Include="user_power.cpp"/><ClCompile Include="pcf_session.cpp"/><ClCompile Include="nvpwr_service.cpp"/><ClCompile Include="power_control.cpp"/><ClCompile Include="xmg_probe.cpp"/><ClCompile Include="nvapi_probe.cpp"/><ClCompile Include="nvapi_tuner.cpp"/></ItemGroup>
+  <ItemGroup><ClInclude Include="monitor.h"/><ClInclude Include="cpu.h"/><ClInclude Include="cpu_ui.h"/><ClInclude Include="cpu_policy.h"/><ClInclude Include="perf_ui.h"/><ClInclude Include="omen_cpu.h"/><ClInclude Include="omen_panel.h"/><ClInclude Include="intel_cpu.h"/></ItemGroup>
   <ItemGroup><ResourceCompile Include="version.rc"/></ItemGroup>
   <!-- Keep the developer's absolute build path out of public binaries. -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">

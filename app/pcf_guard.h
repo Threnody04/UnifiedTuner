@@ -3,7 +3,7 @@
 
 namespace Pcf::Guard {
 struct Limits {
-    unsigned enforced=0, pcf=0, f7=0;
+    unsigned enforced=0, pcf=0, f7=0, total=0;
 };
 enum class Decision { Checking, Active, Release };
 struct Monitor {
@@ -13,14 +13,21 @@ struct Monitor {
     unsigned bad=0, good=0, startup=0;
     bool active=false;
 
+    bool validPlatform(unsigned target,unsigned value) const {
+        // Require exact startup and baseline. A lower in-band budget is a clamp.
+        return value==target || (active && !strict && value>=315000 && value<target);
+    }
     bool hardFault(unsigned target,unsigned value) const {
-        // Never tolerate missing telemetry, a higher cap or a return to stock.
-        return value<150000 || value>target || (target>175000 && value<=175000) ||
-               target-value>maximumDip || (strict && value!=target);
+        if(value<145000 || value>target)return true;
+        if(strict)return value!=target;
+        if(active)return false;
+        return (target>175000 && value<=175000) || target-value>maximumDip;
     }
     Decision step(unsigned target,const Limits& v) {
         if(hardFault(target,v.enforced) || hardFault(target,v.pcf) || hardFault(target,v.f7))
             return Decision::Release;
+        // After confirmation a lower cap can persist under load. Never reassert it.
+        if(active)return Decision::Active;
         const bool dip=target-v.enforced>tolerance || target-v.pcf>tolerance || target-v.f7>tolerance;
         // One streak across sources so rotating mismatches cannot mask each other.
         if(dip){
@@ -28,7 +35,7 @@ struct Monitor {
             if(++bad>=badLimit)return Decision::Release;
         }else{
             bad=0;
-            if(!active && ++good>=goodLimit)active=true;
+            if(++good>=goodLimit)active=true;
         }
         if(!active && ++startup>=maxStartup)return Decision::Release;
         return active ? Decision::Active : Decision::Checking;

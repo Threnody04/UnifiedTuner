@@ -756,18 +756,18 @@ static void UiApplyFonts() {
     UiFont(g_subtitle,g_uiFont);
     UiFont(g_label,g_uiStateFont);
     UiFont(g_hint,g_uiCaptionFont);
-    UiFont(g_details,g_uiStateFont);
+    UiFont(g_details,g_uiStateFont);UiFont(g_exportHardware);
     UiFont(g_note,g_uiCaptionFont);
     UiFont(g_wEdit);UiFont(g_wUnit,g_uiCaptionFont);
     for(auto c:{g_guardTitle,g_sampleTitle,g_advanced})UiFont(c,g_uiStateFont);
-    for(auto c:{g_step[0],g_step[1],g_guardLabel[0],g_guardLabel[1],g_guardHelp,g_ocCurrent[0],g_ocCurrent[1],g_advHelp})UiFont(c,g_uiCaptionFont);
-    for(auto c:{g_guardEdit[0],g_guardEdit[1],g_nvEdit,g_discard,g_curveLink})UiFont(c);
+    for(auto c:{g_step[0],g_step[1],g_platformUnit,g_platformStep[0],g_platformStep[1],g_platformLabel,g_platformNote,g_guardLabel[0],g_guardLabel[1],g_guardHelp,g_ocCurrent[0],g_ocCurrent[1],g_advHelp})UiFont(c,g_uiCaptionFont);
+    for(auto c:{g_guardEdit[0],g_guardEdit[1],g_platformEdit,g_nvEdit,g_discard,g_curveLink})UiFont(c);
     for(auto h:g_quick)UiFont(h,g_uiCaptionFont);
     UiFont(g_footer,g_uiCaptionFont);
     for(auto h:g_nav)UiFont(h);
     UiFont(g_curveToggle);UiFont(g_applyAll);
     for(auto h:{g_limits,g_tuneNote,g_trayHint})UiFont(h,g_uiCaptionFont);
-    UiFont(g_language);UiFont(g_combo);UiFont(g_status,g_uiMonoFont);
+    UiFont(g_language);UiFont(g_adapter);UiFont(g_combo);UiFont(g_status,g_uiMonoFont);
     UiFont(g_tuningInfo,g_uiCaptionFont);
     UiFont(g_restore);UiFont(g_refresh);UiFont(g_restart);UiFont(g_driverHelp);
     UiFont(g_tuneTitle,g_uiStateFont);UiFont(g_tuneReset);UiFont(g_restartNvidia);
@@ -929,13 +929,17 @@ static HBRUSH UiCtlColor(UINT msg,HDC dc,HWND control) {
     if(control==g_state){
         fg=g_uiStateColor;bg=UiBlend(g_uiStateColor,kUiCardInset,20);
         brush=g_uiStateBrush?g_uiStateBrush:g_uiCardInset;
-    } else if(control==g_wEdit || control==g_wUnit || control==g_guardEdit[0] || control==g_guardEdit[1] || control==g_nvEdit){fg=kUiText;bg=kUiCardInset;brush=g_uiCardInset;}
+    } else if(control==Perf::fields[0] || control==Perf::fields[1] || control==CpuUi::edit[0] || control==CpuUi::edit[1] || control==CpuUi::edit[2] || control==CpuUi::edit[3] || control==g_wEdit || control==g_wUnit || control==g_platformUnit || control==g_guardEdit[0] || control==g_guardEdit[1] || control==g_nvEdit || control==g_platformEdit){fg=kUiText;bg=kUiCardInset;brush=g_uiCardInset;}
     else if(control==g_status){fg=kUiTextDim;bg=kUiCardInset;brush=g_uiCardInset;}
     else if(control==g_limits||control==g_trayHint||control==g_advHelp||control==g_guardHelp)fg=kUiTextMuted;
     else if(control==g_ocCurrent[0] || control==g_ocCurrent[1])fg=kUiAccent;
     else if(control==g_tuneNote)fg=RGB(164,204,251);
     else if(control==g_subtitle||control==g_hint||control==g_note||
             control==g_footer||control==g_tuningInfo)fg=kUiTextDim;
+    else if(control==CpuUi::text[1])fg=RGB(137,188,255);
+    else if(control==CpuUi::text[7])fg=RGB(208,168,255);
+    else if(control==CpuUi::text[22] || control==CpuUi::text[13] || control==CpuUi::text[20] || control==CpuUi::text[21])fg=kUiTextMuted;
+    else if(control==CpuUi::text[19])fg=kUiAccent;
     else if(control==g_summaryValue[0])fg=kUiAccent;
     else if(control==g_summaryValue[2])fg=RGB(141,193,255);
     else if(control==g_summaryLabel[0]||control==g_summaryLabel[1]||control==g_summaryLabel[2])fg=kUiTextDim;
@@ -1014,9 +1018,9 @@ static void UiDrawButton(const DRAWITEMSTRUCT* dis) {
     const bool hot=(it!=g_uiButtons.end())&&it->second.hot&&!disabled;
     const bool down=(it!=g_uiButtons.end())&&it->second.pressed&&!disabled;
     const int id=GetDlgCtrlID(h);
-    const bool tab=id>=1300 && id<=1305;
+    const bool tab=id>=1300 && id<=1305 && id!=1302;
     const bool tool=GetParent(h)==g_panel;
-    const bool selected=(tab && h==g_nav[g_page]) || GetPropW(h,L"UT.Selected");
+    const bool selected=(tab && h==g_nav[activeTab()]) || GetPropW(h,L"UT.Selected");
     const bool primary=h==g_applyAll || (tool && (id==28 || id==47));
     const bool danger=(h==g_restartNvidia);
 
@@ -1030,7 +1034,7 @@ static void UiDrawButton(const DRAWITEMSTRUCT* dis) {
             :(hot?UiBlend(g_uiAccentFill,RGB(255,255,255),90):g_uiAccentFill));
         text=disabled?kUiTextMuted:g_uiAccentForeground;
         border=fill;
-    } else if(h==g_stop || (h==g_restore && g_showStop && !disabled)){
+    } else if(h==g_restore && !disabled){
         fill=UiBlend(kUiWarning,kUiCard,hot?30:12);text=kUiWarning;border=kUiWarning;
     } else if(danger) {
         fill=down?UiBlend(kUiDanger,kUiCardInset,40)
@@ -1052,7 +1056,7 @@ static void UiDrawButton(const DRAWITEMSTRUCT* dis) {
         parent card surface is painted over the whole control first, so the
         corners blend into the card and the rounding actually reads.
     */
-    FillRect(dc,&rc,tab || h==g_refresh || h==g_stop || h==g_applyAll?g_uiBackground:g_uiCard);
+    FillRect(dc,&rc,tab || h==g_refresh || h==g_applyAll?g_uiBackground:g_uiCard);
     HBRUSH br=CreateSolidBrush(fill);
     HPEN pen=CreatePen(PS_SOLID,1,border);
     HGDIOBJ ob=SelectObject(dc,br),op=SelectObject(dc,pen);
@@ -1061,7 +1065,9 @@ static void UiDrawButton(const DRAWITEMSTRUCT* dis) {
     SelectObject(dc,ob);SelectObject(dc,op);
     DeleteObject(br);DeleteObject(pen);
 
-    if(tab && id<1303 && g_drafts[id-1300] && !disabled){
+    const bool pending=(id==1300 || id==1301)?g_drafts[id-1300]:
+        (id==1302 || id==1305) && g_drafts[2];
+    if(pending && !disabled){
         const int x=rc.right-UiScale(10),y=UiScale(9),radiusDot=UiScale(3);
         const int saved=SaveDC(dc);
         SelectObject(dc,GetStockObject(DC_BRUSH));SelectObject(dc,GetStockObject(NULL_PEN));
@@ -1073,7 +1079,7 @@ static void UiDrawButton(const DRAWITEMSTRUCT* dis) {
     GetWindowTextW(h,label,128);
     SetBkMode(dc,TRANSPARENT);
     SetTextColor(dc,text);
-    HGDIOBJ of=SelectObject(dc,h==g_stop || (id>=1210 && id<=1213) || (tool && rc.right<=UiScale(135))?g_uiCaptionFont:g_uiFont);
+    HGDIOBJ of=SelectObject(dc,(id>=1210 && id<=1213) || (tool && rc.right<=UiScale(135))?g_uiCaptionFont:g_uiFont);
     RECT tr=rc;tr.left+=UiScale(8);tr.right-=UiScale(8);
     DrawTextW(dc,label,-1,&tr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
     SelectObject(dc,of);
@@ -1105,7 +1111,7 @@ static void UiDrawComboItem(const DRAWITEMSTRUCT* dis) {
            collapsed drop-down area. */
         RECT full{};
         GetClientRect(dis->hwndItem,&full);
-        FillRect(dc,&full,dis->hwndItem==g_language?g_uiBackground:g_uiCard);
+        FillRect(dc,&full,(dis->hwndItem==g_language || dis->hwndItem==g_adapter)?g_uiBackground:g_uiCard);
         HBRUSH fill=CreateSolidBrush(disabled?kUiCard:kUiCardInset);
         HPEN pen=CreatePen(PS_SOLID,1,disabled?kUiBorderSoft:GetFocus()==dis->hwndItem?kUiAccent:kUiBorder);
         HGDIOBJ ob=SelectObject(dc,fill),op=SelectObject(dc,pen);
@@ -1193,6 +1199,7 @@ static void UiDraft(int tab,bool pending){
     if(g_drafts[tab]==pending)return;
     g_drafts[tab]=pending;
     if(g_nav[tab])InvalidateRect(g_nav[tab],nullptr,FALSE);
+    if(tab==2 && g_nav[5])InvalidateRect(g_nav[5],nullptr,FALSE);
 }
 static void UiSelected(HWND h,bool selected){
     if(!h || (GetPropW(h,L"UT.Selected")!=nullptr)==selected)return;
@@ -1209,6 +1216,12 @@ static void UiLayout(HWND hwnd) {
     const int langX=w-m-148;
     UiPlace(g_title,m+54,12,310,34);
     UiPlace(g_subtitle,m+55,47,inner/2-72,21);
+    if(g_adapter){
+        SendMessageW(g_adapter,CB_SETITEMHEIGHT,(WPARAM)-1,UiScale(25));
+        SendMessageW(g_adapter,CB_SETITEMHEIGHT,0,UiScale(30));
+        SendMessageW(g_adapter,CB_SETDROPPEDWIDTH,UiScale(440),0);
+        UiPlace(g_adapter,m+54,44,inner/2-69,248);
+    }
     UiPlace(g_language,langX,24,148,220);
     const int pillX=m+inner/2;
     g_uiStatePill={pillX,21,langX-pillX-14,38,false};
@@ -1218,38 +1231,40 @@ static void UiLayout(HWND hwnd) {
     auto display=[](HWND h,bool on){
         if(h && ((GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE)!=0)!=on)ShowWindow(h,on?SW_SHOWNA:SW_HIDE);
     };
+    display(g_adapter,g_pickGpu && !g_legacyMode);
+    display(g_subtitle,!g_pickGpu || g_legacyMode);
     const int nav=inner-268;
     SetWindowTextW(g_refresh,UiIsChinese()?L"刷新":UiIsRussian()?L"Обновить":L"Refresh");
-    display(g_nav[2],false);
-    const int pages[]={0,1,3,4,5};
-    for(int i=0;i<5;i++){
-        HWND item=g_nav[pages[i]];
-        UiPlace(item,m+i*nav/5,78,(i+1)*nav/5-i*nav/5-8,36);
-        EnableWindow(item,!g_legacyMode || i<2 || i==4);
+    const int count=int(_countof(mainPages));
+    for(int slot=0;slot<count;++slot){
+        const unsigned i=mainPages[slot];
+        HWND item=g_nav[i];
+        UiPlace(item,m+slot*nav/count,78,(slot+1)*nav/count-slot*nav/count-8,36);
+        EnableWindow(item,!g_legacyMode || i<2 || i==5);
     }
+    display(g_nav[2],system && !g_legacyMode);
+    SetWindowTextW(g_nav[5],UiIsChinese()?(g_page==2?L"‹ 系统诊断":L"系统诊断"):
+        UiIsRussian()?(g_page==2?L"‹ Диагностика":L"Диагностика"):(g_page==2?L"‹ Diagnostics":L"Diagnostics"));
     display(g_applyAll,true);
     UiPlace(g_applyAll,w-m-138,78,138,36);
     UiPlace(g_refresh,m+nav+2,78,113,36);
-    const bool release=g_showStop && !home;
-    display(g_refresh,!release);
-    display(g_stop,release);
-    if(release){
-        UiPlace(g_stop,m+nav,78,119,36);
-        SetWindowTextW(g_stop,UiIsChinese()?L"恢复 175 W":UiIsRussian()?L"К 175 Вт":L"Reset 175 W");
-        UiFont(g_stop,g_uiCaptionFont);
-    }
+    display(g_refresh,true);
     for(HWND c:{g_label,g_combo,g_restore,g_hint,g_note,g_limits,g_sampleTitle})display(c,home);
     for(HWND c:{g_tuneTitle,g_tuningInfo,g_tuneReset,g_tuneNote,g_discard,g_ocSlider[0],g_ocSlider[1],
                 g_ocCurrent[0],g_ocCurrent[1],g_advanced,g_advHelp})display(c,clocks);
     display(g_curveLink,clocks && !g_legacyMode && g_curveMode);
     display(g_curveToggle,clocks && !g_legacyMode);
 
-    for(HWND c:{g_wSlider,g_wEdit,g_quick[0],g_quick[1],g_quick[2],g_quick[3],g_step[0],g_step[1],
+    for(HWND c:{g_wSlider,g_quick[0],g_quick[1],g_quick[2],g_quick[3],g_step[0],g_step[1]})display(c,home && (g_customView || g_direct));
+    for(HWND c:{g_wEdit,g_platformLabel,g_platformEdit,g_platformNote,g_platformSlider,g_platformUnit,g_platformStep[0],g_platformStep[1],
                 g_guardLabel[0],g_guardLabel[1],g_guardEdit[0],g_guardEdit[1],g_guardTitle,g_guardHelp})display(c,home && g_customView);
     display(g_wUnit,home && (g_customView || g_direct));display(g_nvEdit,home && g_direct);
-    for(HWND c:{g_details,g_status,g_restart,g_restartNvidia,g_driverHelp})display(c,system);
+    display(g_details,system && g_legacyMode);
+    for(HWND c:{g_status,g_restart,g_restartNvidia,g_driverHelp})display(c,system);
+    display(g_exportHardware,system && !g_legacyMode);
     for(int i=0;i<3;i++)for(HWND c:{g_summaryLabel[i],g_summaryValue[i],g_summaryHint[i]})display(c,home);
-    const bool tools=!home && !clocks && !system;
+    CpuUi::layout(g_page==2,m,inner,height);
+    const bool tools=g_page==3 || g_page==4;
     if(g_panel && !g_popup){
         UiPlace(g_panel,(w-800)/2,126,800,516);
         display(g_panel,tools);
@@ -1260,10 +1275,12 @@ static void UiLayout(HWND hwnd) {
     const int top=128;
     if(system){
         UiAddCard(m,top,inner,height-top-44);
-        UiPlace(g_details,m+18,top+17,inner-615,28);
-        UiPlace(g_driverHelp,w-m-580,top+12,152,36);
-        UiPlace(g_restart,w-m-418,top+12,200,36);
-        UiPlace(g_restartNvidia,w-m-208,top+12,190,36);
+        UiPlace(g_details,m+18,top+17,inner-672,28);
+        UiPlace(g_nav[2],m+18,top+12,inner-668,36);
+        UiPlace(g_exportHardware,w-m-640,top+12,148,36);
+        UiPlace(g_driverHelp,w-m-482,top+12,122,36);
+        UiPlace(g_restart,w-m-350,top+12,158,36);
+        UiPlace(g_restartNvidia,w-m-182,top+12,164,36);
         UiAddCard(m+14,top+62,inner-28,height-top-120,true);
         UiPlace(g_status,m+26,top+72,inner-52,height-top-140);
     }
@@ -1287,21 +1304,27 @@ static void UiLayout(HWND hwnd) {
         UiPlace(g_label,px,y+16,pw,26);
         UiPlace(g_combo,px,y+52,pw,310);
         SendMessageW(g_combo,CB_SETDROPPEDWIDTH,UiScale(440),0);
-        if(g_customView){
+        auto wattsRow=[&](int dy,HWND slider,HWND* step,HWND edit,HWND unit){
+            const int bx=px+pw-168;
+            UiPlace(slider,px,y+dy+4,pw-245,30);
+            UiPlace(step[0],bx-70,y+dy,64,34);
+            inputBox(edit,bx,y+dy,98,21);
+            UiPlace(unit,bx+74,y+dy+8,18,20);
+            UiPlace(step[1],bx+104,y+dy,64,34);
+        };
+        if(g_customView || g_direct){
             for(int i=0;i<4;++i){
                 int a=i*(pw+8)/4,b=(i+1)*(pw+8)/4;
                 UiPlace(g_quick[i],px+a,y+101,b-a-8,34);
             }
-            const int bx=px+pw-168;
-            UiPlace(g_wSlider,px,y+154,pw-245,30);
-            UiPlace(g_step[0],bx-70,y+150,64,34);
-            inputBox(g_wEdit,bx,y+150,98,21);
-            UiPlace(g_wUnit,bx+74,y+158,18,20);
-            UiPlace(g_step[1],bx+104,y+150,64,34);
-        }else if(g_direct){
-            inputBox(g_nvEdit,px,y+102,130,24);UiPlace(g_wUnit,px+103,y+110,18,20);
+            wattsRow(150,g_wSlider,g_step,g_direct?g_nvEdit:g_wEdit,g_wUnit);
         }
-        UiPlace(g_hint,px,y+(g_customView?205:g_direct?155:108),pw,60);
+        UiPlace(g_hint,px,y+(g_customView || g_direct?187:108),pw,42);
+        if(g_customView){
+            UiPlace(g_platformLabel,px,y+230,pw,21);
+            wattsRow(252,g_platformSlider,g_platformStep,g_platformEdit,g_platformUnit);
+            UiPlace(g_platformNote,px,y+291,pw,20);
+        }
         UiPlace(g_restore,px,y+h-56,pw,38);
         const int x=tx+20,width=tw-40;
         if(g_customView){
@@ -1412,7 +1435,7 @@ static void UiLanguageChanged(HWND hwnd) {
     for(const auto& item:g_uiText) if(IsWindow(item.first))SetWindowTextW(item.first,UiTranslate(item.second).c_str());
     UiTargets();
     UiLayout(hwnd);
-    SetWindowTextW(hwnd,UiIsChinese()?L"Unified Tuner 4.3.1 — 统一 RTX 调优器":L"Unified Tuner 4.3.1");
+    SetWindowTextW(hwnd,UiIsChinese()?L"Unified Tuner 4.6.3 — 统一 RTX 调优器":L"Unified Tuner 4.6.3");
     std::wstring path=UiSettingsPath();if(!path.empty())WritePrivateProfileStringW(L"Interface",L"Language",std::to_wstring(g_uiLanguage).c_str(),path.c_str());
     InvalidateRect(hwnd,nullptr,TRUE);
 }

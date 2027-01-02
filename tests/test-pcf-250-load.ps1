@@ -15,13 +15,14 @@ $h=[IO.File]::ReadAllText("$root\app\pcf_session.h")
 $src=[IO.File]::ReadAllText("$root\app\pcf_session.cpp")
 if(!$src.Contains('Guard::Monitor monitor{};')){throw 'Unexpected guard version'}
 $src=$src.Replace('Guard::Monitor monitor{};', 'Guard::Monitor monitor{true};')
+$src=$src.Replace('const unsigned platform=c->platform;', 'const unsigned platform=c->platform;if(platform)return Rejected;')
 if(!$h.Contains('mw<=r.maxMw;') -or !$src.Contains('if(r.reasons&0x60)return Thermal;')){throw 'Unexpected worker version'}
 $h=$h.Replace('mw<=r.maxMw;', 'mw<=r.maxMw && mw==250000 && ShortLoad::baseline(r);')
-if(!$src.Contains('c->rc=gpu.request(mw);') -or !$h.Contains('#include "user_power.h"')){throw 'Expected source anchors missing'}
+if(!$src.Contains('c->rc=platform?gpu.requestPlatform(platform,mw,false):gpu.request(mw);') -or !$h.Contains('#include "user_power.h"')){throw 'Expected source anchors missing'}
 $h=$h.Replace('#include "user_power.h"',('#include "user_power.h"'+[Environment]::NewLine+'#include "pcf-250-load.h"'))
 $src=$src.Replace('if(r.reasons&0x60)return Thermal;', 'if(!ShortLoad::within(r))return SampleFault; if(r.reasons&0x60)return Thermal;')
-$src=$src.Replace('c->rc=gpu.request(mw);','ShortLoad::applied=GetTickCount64(); c->rc=gpu.request(mw);')
-$match='monitor.hardFault(mw,r.enforced) || !gpu.readLimits(values,mw,monitor)'
+$src=$src.Replace('c->rc=platform?gpu.requestPlatform(platform,mw,false):gpu.request(mw);','ShortLoad::applied=GetTickCount64(); c->rc=platform?gpu.requestPlatform(platform,mw,false):gpu.request(mw);')
+$match='monitor.hardFault(mw,r.enforced) || !gpu.readLimits(values,mw,monitor,platform?platform:platformBase)'
 if(!$src.Contains($match) -or !$src.Contains('State result=run(c);')){throw 'Unexpected policy check'}
 $src=$src.Replace($match,'r.enforced!=mw || !ShortLoad::verify(gpu,r,mw,values.pcf,values.f7)')
 $src=$src.Replace('State result=run(c);','State result=run(c); ShortLoad::saveTrace(result,c->reason,c->rc);')

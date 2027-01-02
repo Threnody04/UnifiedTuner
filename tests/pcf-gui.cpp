@@ -12,6 +12,9 @@ static void paintChildren(HWND window,HDC dc){
         int saved=SaveDC(dc);OffsetViewportOrgEx(dc,box.left,box.top,nullptr);
         IntersectClipRect(dc,0,0,box.right-box.left,box.bottom-box.top);
         if(child==g_panel)paintChildren(child,dc);
+        else if(child==CpuUi::edit[0] || child==CpuUi::edit[1] || child==CpuUi::edit[2] || child==CpuUi::edit[3] || child==Perf::fields[0] || child==Perf::fields[1] ||
+                child==g_wEdit || child==g_platformEdit || child==g_guardEdit[0] || child==g_guardEdit[1])
+            SendMessageW(child,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT|PRF_ERASEBKGND);
         else SendMessageW(child,WM_PRINT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT|PRF_ERASEBKGND);
         RestoreDC(dc,saved);
     }
@@ -59,14 +62,22 @@ int wmain(int argc,wchar_t** argv){
     probe.temperature=50;probe.draw=30000;probe.utilization=5;probe.reasons=0;
     for(unsigned limit:{175000u,200000u,225000u,249999u,250000u,300000u,UserPower::NA}){
         probe.maxMw=limit;
-        for(unsigned w=149;w<=251;++w)
-            VERIFY(Pcf::ready(probe,w)==(w>=150 && w<=250 && w!=175 && limit!=UserPower::NA && w*1000<=limit));
+        for(unsigned w=4;w<=251;++w)
+            VERIFY(Pcf::ready(probe,w)==(w>=145 && w<=250 && w!=175 && limit!=UserPower::NA && w*1000<=limit));
+    }
+    for(unsigned def:{5000u,65000u,95000u,115000u,140000u,175000u,UserPower::NA}){
+        for(unsigned low:{5000u,25000u,94900u,174700u}){
+            auto dev=probe;dev.defaultMw=def;dev.minMw=low;dev.maxMw=175000;
+            auto vals=Pcf::recommendations(dev,true);
+            unsigned previous=0;
+            for(auto x:vals){VERIFY(x>=low && x<=dev.maxMw && x>previous && !(x%100));previous=x;}
+        }
     }
     probe.maxMw=250000;
-    for(unsigned mw=149900;mw<=250100;mw+=100){
+    for(unsigned mw=4900;mw<=250100;mw+=100){
         SetWindowTextW(g_wEdit,PowerView::digits(mw).c_str());
-        VERIFY(PowerView::targetMw(g_wEdit)==(mw>=150000 && mw<=250000?mw:0));
-        VERIFY(Pcf::readyMw(probe,mw)==(mw>=150000 && mw<=250000 && mw!=175000));
+        VERIFY(PowerView::targetMw(g_wEdit)==(mw>=5000 && mw<=250000?mw:0));
+        VERIFY(Pcf::readyMw(probe,mw)==(mw>=145000 && mw<=250000 && mw!=175000));
     }
     VERIFY(!Pcf::readyMw(probe,199999) && !Pcf::readyMw(probe,~0u));
     for(auto s:{L"175.00",L"174.",L"175.a",L"250.1",L"2e2",L"199.45"}){
@@ -76,36 +87,260 @@ int wmain(int argc,wchar_t** argv){
     VERIFY(!probe.eligible({UserPower::Path::NVML,201000}));
     probe.ac=false;VERIFY(!Pcf::ready(probe,250));
     probe.ac=true;probe.reasons=0x40;VERIFY(!Pcf::ready(probe,250));
-    probe.reasons=0;probe.driver=L"unknown";VERIFY(!Pcf::ready(probe,250));
+    probe.reasons=0;
+    { auto unknown=probe;unknown.driver=L"unknown";VERIFY(!Pcf::ready(unknown,250)); }
     out<<"PCF range, NVML separation and preflight checks OK"<<std::endl;
     for(int i=0;i<4;++i){
         SendMessageW(g_quick[i],BM_CLICK,0,0);
-        VERIFY(PowerView::watts()==Pcf::presets[i]);
-        VERIFY(IsWindowEnabled(g_applyAll)==BOOL(Pcf::ready(r,Pcf::presets[i])));
-        VERIFY(SendMessageW(g_wSlider,TBM_GETPOS,0,0)==Pcf::presets[i]);
-        out<<Pcf::presets[i]<<" W button enabled for apply="<<IsWindowEnabled(g_applyAll)<<std::endl;
+        VERIFY(PowerView::watts()==(Pcf::recommendations(r,false)[i]/1000));
+        VERIFY(IsWindowEnabled(g_applyAll)==BOOL(Pcf::ready(r,(Pcf::recommendations(r,false)[i]/1000))));
+        VERIFY(SendMessageW(g_wSlider,TBM_GETPOS,0,0)==(Pcf::recommendations(r,false)[i]/1000));
+        out<<(Pcf::recommendations(r,false)[i]/1000)<<" W button enabled for apply="<<IsWindowEnabled(g_applyAll)<<std::endl;
     }
-    for(unsigned w=150;w<=250;++w){
+    for(unsigned w=5;w<=250;++w){
         SendMessageW(g_wSlider,TBM_SETPOS,TRUE,w);
         SendMessageW(win,WM_HSCROLL,TB_THUMBTRACK,reinterpret_cast<LPARAM>(g_wSlider));
         VERIFY(PowerView::watts()==w);
         VERIFY(IsWindowEnabled(g_applyAll)==BOOL(Pcf::ready(r,w)));
         if(w*1000>r.maxMw || w==175)VERIFY(!IsWindowEnabled(g_applyAll));
     }
-    for(auto s:{L"",L"149",L"251",L"1x9",L"999"}){
+    for(auto s:{L"",L"144",L"251",L"1x9",L"999"}){
         SetWindowTextW(g_wEdit,s);VERIFY(!IsWindowEnabled(g_applyAll));
     }
     SetWindowTextW(g_wEdit,L"200");VERIFY(PowerView::watts()==200);
-    for(HWND h:{g_wEdit,g_wSlider,g_applyAll,g_restore,g_quick[0],g_quick[3]}){
+    for(HWND h:{g_platformSlider,g_platformEdit,g_platformStep[0],g_platformStep[1],g_wEdit,g_wSlider,g_applyAll,g_restore,g_quick[0],g_quick[3]}){
         RECT b{};GetWindowRect(h,&b);VERIFY(b.right>b.left && b.bottom>b.top);
     }
     if(!apply){
+        VERIFY(IsWindowEnabled(g_restore) && Studio::input(g_restore)==PowerView::restoreLabel());
+        SetWindowTextW(g_guardEdit[0],L"5");
+        SendMessageW(g_restore,BM_CLICK,0,0);
+        VERIFY(!IsWindowEnabled(g_restore) && !g_drafts[0] && !Changes::Plan{}.power);
+        VERIFY(Studio::input(g_guardEdit[0])==L"0" && PowerView::watts()==Pcf::stockW);
+        {
+            Cpu::sample();Sleep(1050);Cpu::sample();
+            out<<"CPU monitor mW="<<Cpu::live.package<<" use="<<Cpu::live.usage<<" MHz="<<Cpu::live.mhz<<" model="<<Cpu::supported<<std::endl;
+            VERIFY(mainPages[2]==3 && mainPages[3]==4 && mainPages[4]==5);
+            Navigate(win,5);SendMessageW(g_nav[2],BM_CLICK,0,0);CpuUi::render();
+            VERIFY(activeTab()==5);
+            VERIFY(g_page==2 && !CpuUi::editing && !Changes::Plan{}.cpu);
+            out<<"OMEN state="<<int(CpuUi::base.status)<<" PL4="<<CpuUi::base.cpu.peak<<" IccMax="<<CpuUi::base.cpu.amps<<std::endl;
+            for(int j=0;j<4;j++){
+                VERIFY(SendMessageW(CpuUi::slider[j],TBM_GETRANGEMIN,0,0)==Cpu::CpuLimits::low[j]);
+                VERIFY(SendMessageW(CpuUi::slider[j],TBM_GETRANGEMAX,0,0)==Cpu::CpuLimits::high[j]);
+                VERIFY(Studio::input(CpuUi::edit[j])==(CpuUi::base.clean()?std::to_wstring(CpuUi::base.cpu.at(j)):L""));
+            }
+            renderPreview(win,"cpu.bmp");
+            {
+                auto parsed=OmenCpu::parse("2027-01-02 11:22:33 GetUnleashedModePowerLimit4(), has value=291\r\n"
+                    "2027-01-02 11:22:33 GetUnleashedModeIccMax(), has value=283\n");
+                VERIFY(parsed.pl4==291 && parsed.icc==283);
+                parsed=OmenCpu::parse("2027-01-02 11:22:33 GetUnleashedModePowerLimit4(), has value=291\r\n"
+                    "2027-01-02 11:22:34 GetUnleashedModeIccMax(), has value=283\n");
+                VERIFY(!parsed.pl4 && parsed.icc==283);
+                VERIFY(!OmenCpu::parse("2027-01-02 11:22:33 GetUnleashedModeIccMax(), has value=283x\n").icc);
+                out<<"CPU Windows settings="<<Perf::book.rows.size()<<" PL4="<<OmenCpu::current.pl4<<" IccMax="<<OmenCpu::current.icc<<std::endl;
+                for(auto& item:Perf::book.rows)out<<"kind "<<int(item.kind)<<" class "<<item.cls<<" min/max/step "<<item.low<<"/"<<item.high<<"/"<<item.step<<" enum "<<item.choices.size()<<" AC/DC "<<item.values[0].available<<item.values[1].available<<std::endl;
+                SendMessageW(Perf::modes[1],BM_CLICK,0,0);
+                VERIFY(Perf::advanced && !IsWindowVisible(CpuUi::edit[0]) && !Changes::Plan{}.pending());
+                renderPreview(win,"performance.bmp");
+                auto actual=Perf::book;
+                Ppm::Row sample;
+                sample.kind=Ppm::MaximumState;sample.step=1;sample.high=100;
+                for(auto& v:sample.values)v={99,99,99,true,true,{}};
+                Perf::book.rows={sample};Perf::selected=0;Perf::fill();UiLayout(win);
+                SetWindowTextW(Perf::fields[0],L"101");VERIFY(!Changes::Plan{}.ready() && g_drafts[2]);
+                SetWindowTextW(Perf::fields[0],L"80");SetWindowTextW(Perf::fields[1],L"75");
+                VERIFY(Changes::Plan{}.ready() && Changes::Plan{}.policy.size()==2 && Changes::Plan{}.confirmText().find(L"AC 99")!=std::wstring::npos);
+                struct Fake {
+                    DWORD value[2]{99,99};
+                    bool switched=false,fail=false,badUndo=false;
+                    bool same(){return !switched;}
+                    bool read(GUID,unsigned i,DWORD& n){n=value[i];return true;}
+                    bool write(Ppm::Change c,DWORD n){
+                        if((fail && c.source) || (badUndo && n==99))return false;
+                        value[c.source]=n;return true;
+                    }
+                    bool activate(){return true;}
+                } fake;
+                auto& catalog=Perf::book;
+                auto list=catalog.changes();
+                using Result=Ppm::Catalog::Result;
+                fake.switched=true;VERIFY(catalog.apply(fake,list)==Result::Conflict);
+                fake.switched=false;fake.value[0]=85;VERIFY(catalog.apply(fake,list)==Result::Conflict);
+                fake.value[0]=99;fake.fail=true;VERIFY(catalog.apply(fake,list)==Result::Reverted && fake.value[0]==99);
+                fake.badUndo=true;VERIFY(catalog.apply(fake,list)==Result::Uncertain && fake.value[0]==80);
+                fake={};VERIFY(catalog.apply(fake,list)==Result::Applied && fake.value[1]==75 && !catalog.dirty());
+                Perf::render();SendMessageW(Perf::undo,BM_CLICK,0,0);
+                VERIFY(catalog.dirty() && catalog.changes()[0].to==99);
+                SendMessageW(Perf::discard,BM_CLICK,0,0);VERIFY(!catalog.dirty());
+                sample.kind=Ppm::MinimumState;catalog.rows.push_back(sample);catalog.rows.back().values[0].next=95;
+                VERIFY(!catalog.valid());
+                catalog.rows.back().values[0].next=50;VERIFY(catalog.valid());
+                catalog.rows[0].id.Data1=2;
+                VERIFY(catalog.apply(fake,catalog.changes())==Result::Conflict);
+                Perf::book=actual;Perf::fill();SendMessageW(Perf::modes[0],BM_CLICK,0,0);
+                VERIFY(!Perf::advanced && !Changes::Plan{}.pending());
+                out<<"CPU policy staging, conflict, failure, rollback and OMEN parsing PASS"<<std::endl;
+            }
+            const auto old=Cpu::live;const bool supported=Cpu::supported;
+            {
+                using OmenPanel::Snapshot;
+                using OmenPanel::Status;
+                const Snapshot begin{Status::Ready,{160,160,291,283},735,{}};
+                const Cpu::CpuLimits high{180,210,350,320},low{35,35,169,200};
+                struct Mock {
+                    Snapshot now;
+                    int writes=0,clicks=0;
+                    bool drift=false,stuck=false;
+                    bool read(Snapshot& s){s=now;return true;}
+                    bool power(){return true;}
+                    void wait(){}
+                    bool set(int i,unsigned n){
+                        ++writes;now.cpu.at(i)=n;now.status=Status::Pending;
+                        if(drift)now.aux[1]=123;
+                        return now.cpu.valid();
+                    }
+                    bool invoke(){++clicks;if(!stuck)now.status=Status::Ready;return true;}
+                } mock{begin};
+                VERIFY(OmenPanel::submit(mock,begin,high)==Status::Submitted && mock.writes==4 && mock.clicks==1);
+                auto prev=mock.now;
+                VERIFY(OmenPanel::submit(mock,prev,low)==Status::Submitted && mock.now.cpu==low);
+                mock=Mock{begin};auto one=begin.cpu;one.amps=263;
+                VERIFY(OmenPanel::submit(mock,begin,one)==Status::Submitted && mock.writes==1);
+                mock=Mock{begin};mock.now.status=Status::Pending;
+                VERIFY(OmenPanel::submit(mock,begin,one)==Status::Conflict && mock.writes==0);
+                mock=Mock{begin};mock.now.cpu.peak=290;
+                VERIFY(OmenPanel::submit(mock,begin,one)==Status::Conflict && mock.writes==0);
+                mock=Mock{begin};mock.drift=true;
+                VERIFY(OmenPanel::submit(mock,begin,high)==Status::Partial && mock.clicks==0);
+                mock=Mock{begin};mock.stuck=true;
+                VERIFY(OmenPanel::submit(mock,begin,high)==Status::Unconfirmed && mock.clicks==1);
+                CpuUi::base=begin;CpuUi::initial=begin.cpu;CpuUi::initialPid=begin.pid;
+                CpuUi::fill(begin.cpu);
+                out<<"OMEN simulated submission order, unchanged, pending, interference and timeout PASS"<<std::endl;
+            }
+            Cpu::supported=true;Cpu::live={};Cpu::live.usage=5;Cpu::lastTick=GetTickCount64();CpuUi::render();
+            SetWindowTextW(CpuUi::edit[0],L"80");SetWindowTextW(CpuUi::edit[1],L"130");
+            VERIFY(SendMessageW(CpuUi::slider[0],TBM_GETPOS,0,0)==80 && g_drafts[2]);
+            auto cpuPlan=Changes::Plan{};
+            VERIFY(cpuPlan.cpu && cpuPlan.ready() && cpuPlan.confirmText().find(L"160 → 80 W")!=std::wstring::npos);
+            SetWindowTextW(CpuUi::edit[2],L"351");VERIFY(!Changes::Plan{}.ready());
+            SetWindowTextW(CpuUi::edit[2],L"350");SetWindowTextW(CpuUi::edit[3],L"321");VERIFY(!Changes::Plan{}.ready());
+            SetWindowTextW(CpuUi::edit[3],L"320");VERIFY(Changes::Plan{}.ready());
+            VERIFY(Changes::Plan{}.confirmText().find(L"283 → 320 A")!=std::wstring::npos);
+            VERIFY(Changes::Plan{}.confirmText().find(L"291 → 350 W")!=std::wstring::npos);
+            SendMessageW(CpuUi::reset,BM_CLICK,0,0);VERIFY(!CpuUi::editing && !CpuUi::submitted);
+            SetWindowTextW(CpuUi::edit[0],L"80");
+            SendMessageW(CpuUi::slider[1],TBM_SETPOS,TRUE,70);
+            SendMessageW(win,WM_HSCROLL,TB_THUMBTRACK,reinterpret_cast<LPARAM>(CpuUi::slider[1]));
+            VERIFY(!Changes::Plan{}.ready() && CpuUi::draft().burst==70);
+            SetWindowTextW(CpuUi::edit[1],L"130");Cpu::live.usage=100;VERIFY(!Changes::Plan{}.ready());
+            Cpu::live.usage=9;Cpu::live.thermal=1;VERIFY(!Changes::Plan{}.ready());Cpu::live.thermal=0;
+            Cpu::supported=false;VERIFY(!Changes::Plan{}.ready());
+            Cpu::supported=supported;Cpu::live=old;
+            SendMessageW(CpuUi::discard,BM_CLICK,0,0);
+            VERIFY(!CpuUi::editing && !CpuUi::submitted && !Changes::Plan{}.pending());
+            {
+                auto keep=CpuUi::base;
+                Cpu::supported=true;Cpu::live={};Cpu::live.usage=9;Cpu::lastTick=GetTickCount64();
+                CpuUi::base={};CpuUi::base.sdk=true;CpuUi::base.status=OmenPanel::Status::Ready;
+                CpuUi::direct=true;
+                VERIFY(!IntelCpu::decode(0x4b000000,CpuUi::base.cpu) && !IntelCpu::decode(19,CpuUi::base.cpu));
+                VERIFY(IntelCpu::decode(0x4b40a0a0,CpuUi::base.cpu));
+                CpuUi::sdkInitial=CpuUi::base.cpu;
+                CpuUi::fill(CpuUi::base.cpu);
+                VERIFY(CpuUi::base.clean() && CpuUi::base.cpu.amps==263 && CpuUi::base.cpu.peak==0);
+                VERIFY(Studio::input(CpuUi::edit[2]).empty() && !Changes::Plan{}.pending());
+                renderPreview(win,"cpu-sdk.bmp");
+                SetWindowTextW(CpuUi::edit[3],L"260");
+                auto review=Changes::Plan{};
+                VERIFY(review.ready() && review.confirmText().find(L"263 → 260 A")!=std::wstring::npos);
+                VERIFY(review.confirmText().find(L"PL4")==std::wstring::npos);
+                SetWindowTextW(CpuUi::edit[2],L"0");VERIFY(!Changes::Plan{}.ready());
+                SetWindowTextW(CpuUi::edit[2],L"350");
+                VERIFY(Changes::Plan{}.ready() && Changes::Plan{}.confirmText().find(L"— → 350 W")!=std::wstring::npos);
+                SetWindowTextW(CpuUi::edit[2],L"");VERIFY(Changes::Plan{}.ready());
+                CpuUi::discardEdits();VERIFY(!Changes::Plan{}.pending());
+                CpuUi::last=CpuUi::base.cpu;CpuUi::submitted=true;Cpu::live.pl1=130;
+                for(int j=0;j<2;j++){Cpu::lastTick++;CpuUi::watch(Cpu::live);}
+                VERIFY(CpuUi::submitted);Cpu::lastTick++;CpuUi::watch(Cpu::live);
+                VERIFY(!CpuUi::submitted && !CpuUi::notice.empty() && !Changes::Plan{}.pending());
+                CpuUi::direct=false;CpuUi::base=keep;CpuUi::sdkInitial={};CpuUi::notice.clear();
+                CpuUi::fill(keep.clean()?keep.cpu:Cpu::CpuLimits{});Cpu::supported=supported;Cpu::live=old;
+                out<<"Independent SDK draft, blank PL4, confirmation, decode and conflict without rewrite PASS"<<std::endl;
+            }
+            Navigate(win,0);
+            std::vector<BYTE> raw(44+264+316*2);
+            auto store=[&](size_t at,auto v){memcpy(raw.data()+at,&v,sizeof(v));};
+            store(0,0x48576953u);store(4,1u);store(12,100ll);
+            store(20,44u);store(24,264u);store(28,1u);store(32,308u);store(36,316u);store(40,2u);
+            memcpy(raw.data()+52,"CPU [#0]",8);
+            for(int i=0;i<2;++i){
+                size_t n=308+i*316;
+                store(n,5u);strcpy_s(reinterpret_cast<char*>(raw.data()+n+12),128,i?"PL2 Power Limit (Dynamic)":"PL1 Power Limit (Dynamic)");
+                raw[n+268]='W';store(n+284,i?130.:80.);
+            }
+            Cpu::Sample hw{};
+            VERIFY(Cpu::parseHw(raw.data(),raw.size(),101,hw) && hw.pl1==80 && hw.pl2==130);
+            VERIFY(!Cpu::parseHw(raw.data(),raw.size(),111,hw) && !Cpu::parseHw(raw.data(),raw.size()-1,101,hw));
+            store(40,~0u);VERIFY(!Cpu::parseHw(raw.data(),raw.size(),101,hw));
+            out<<"CPU draft, slider, limits, lock, no-write, stale and truncated sensors PASS"<<std::endl;
+        }
         const auto hardware=r;
+        r=probe;r.maxMw=175000;r.defaultMw=95000;r.ac=true;r.events=true;r.driver=L"621.47";
+        PowerView::render();
+        for(int w=315;w<=375;w++){
+            SendMessageW(g_platformSlider,TBM_SETPOS,TRUE,w);
+            SendMessageW(win,WM_HSCROLL,TB_THUMBTRACK,reinterpret_cast<LPARAM>(g_platformSlider));
+            VERIFY(PowerView::platformMw()==unsigned(w)*1000 && !PowerView::busy());
+            VERIFY(BOOL(w>315)==IsWindowEnabled(g_platformStep[0]) && BOOL(w<375)==IsWindowEnabled(g_platformStep[1]));
+            VERIFY(Changes::Plan{}.platform==(w==315?0u:unsigned(w)*1000));
+        }
+        SetWindowTextW(g_platformEdit,L"334");
+        VERIFY(SendMessageW(g_platformSlider,TBM_GETPOS,0,0)==334);
+        SendMessageW(g_platformStep[1],BM_CLICK,0,0);VERIFY(PowerView::platformMw()==335000);
+        SendMessageW(g_platformStep[0],BM_CLICK,0,0);VERIFY(PowerView::platformMw()==334000);
+        SetWindowTextW(g_guardEdit[0],L"9");
+        VERIFY(Changes::Plan{}.confirmText().find(L"9 min")!=std::wstring::npos);
+        SetWindowTextW(g_guardEdit[0],L"0");
+        SetWindowTextW(g_platformEdit,L"375");
+        VERIFY(Changes::Plan{}.ready() && Changes::Plan{}.platform==375000 && IsWindowEnabled(g_applyAll));
+        SetWindowTextW(g_wEdit,L"160");VERIFY(Changes::Plan{}.ready());
+        SetWindowTextW(g_wEdit,L"225");VERIFY(!Changes::Plan{}.ready());
+        VERIFY(Changes::Plan{}.blocked.find(L"175")!=std::wstring::npos);
+        r.maxMw=250000;PowerView::render();
+        for(auto gpu:{145000u,175000u,199900u,225000u,250000u}){
+            SetWindowTextW(g_wEdit,PowerView::digits(gpu).c_str());
+            const Changes::Plan combined;
+            VERIFY(combined.ready() && combined.platform==375000 && combined.watts==gpu);
+        }
+        RECT note{},restore{};
+        GetWindowRect(g_platformNote,&note);GetWindowRect(g_restore,&restore);
+        VERIFY(note.bottom<=restore.top);
+        renderPreview(win,"tpp-slider.bmp");
+        PowerView::guard={Pcf::Active,Pcf::None,250,0,250000,225000,230000,330000,375000};
+        PowerView::customSelection();
+        VERIFY(!IsWindowEnabled(g_platformSlider) && !IsWindowEnabled(g_platformEdit) && !IsWindowEnabled(g_platformStep[0]));
+        VERIFY(Studio::input(g_platformNote).find(L"330 / 375")!=std::wstring::npos);
+        PowerView::guard={};
+        r.maxMw=175000;PowerView::render();
+        SetWindowTextW(g_wEdit,L"175");r.utilization=20;VERIFY(!Changes::Plan{}.ready());r.utilization=5;
+        for(auto invalid:{L"376",L"314",L"0",L"",L"315.5"}){
+            SetWindowTextW(g_platformEdit,invalid);VERIFY(!Changes::Plan{}.ready());
+        }
+        SendMessageW(g_restore,BM_CLICK,0,0);VERIFY(PowerView::platformMw()==315000 && !Changes::Plan{}.power);
+        VERIFY(SendMessageW(g_platformSlider,TBM_GETPOS,0,0)==315);
+        out<<"TPP slider 315-375, steps, shared timer, lower readback and session lock PASS"<<std::endl;
+        out<<"Platform 375 + GPU 145 to 250, idle and range gates, manual reset PASS"<<std::endl;
+        SetWindowTextW(g_wEdit,L"200");
         r=probe;r.ac=true;r.driver=L"621.47";r.reasons=0;r.hp=1;
         PowerView::render();
         VERIFY(PowerView::options.size()==6);
         SendMessageW(g_combo,CB_SETCURSEL,5,0);PowerView::selection();
         VERIFY(g_direct && !g_customView);
+        SetWindowTextW(g_nvEdit,L"5.1");VERIFY(PowerView::directMw()==5100 && IsWindowEnabled(g_applyAll));
+        SendMessageW(g_quick[2],BM_CLICK,0,0);VERIFY(PowerView::directMw()==Pcf::recommendations(r,true)[2]);
         SetWindowTextW(g_nvEdit,L"199.9");
         VERIFY(PowerView::directMw()==199900 && IsWindowEnabled(g_applyAll) && g_drafts[0]);
         for(auto invalid:{L"200.1",L"0.1",L"1..",L"199.99",L"NaN"}){
@@ -122,8 +357,37 @@ int wmain(int argc,wchar_t** argv){
     if(!apply){
         // Verify drafts against live hardware using GET only. Never apply the draft.
         SetWindowPos(win,nullptr,-16000,-16000,UiScale(964),UiScale(728),SWP_NOZORDER|SWP_NOACTIVATE);
-        ShowWindow(win,SW_SHOWNOACTIVATE);Navigate(win,0);renderPreview(win,"home.bmp");
+        ShowWindow(win,SW_SHOWNOACTIVATE);Navigate(win,0);
+        SetWindowTextW(g_wEdit,L"175");SetWindowTextW(g_platformEdit,L"350");
+        renderPreview(win,"home.bmp");
+        SetWindowTextW(g_platformEdit,L"315");SetWindowTextW(g_wEdit,L"200");
         Navigate(win,5);renderPreview(win,"system.bmp");
+        const auto report=PowerView::compatibility(r);
+        VERIFY(IsWindowVisible(g_exportHardware) && report.find(L"8E9A103C")!=std::wstring::npos);
+        VERIFY(report.find(r.adapters[0].uuid)==std::wstring::npos && report.find(r.identity)==std::wstring::npos);
+        VERIFY(PowerView::writeHardware(L"hardware-test.txt",report));
+        {
+            const auto physical=r;
+            r.host={L"Example",L"Desktop",L"1.00"};r.hp=UserPower::NA;r.hpStatus.clear();
+            r.adapters={{0,L"NVIDIA GeForce RTX 4070",L"one"},{1,L"NVIDIA GeForce RTX 4070",L"two"}};
+            r.identity.clear();r.gpu.clear();r.adapter=UserPower::NA;
+            PowerView::render();VERIFY(g_pickGpu && IsWindowVisible(g_adapter) && !IsWindowVisible(g_subtitle));
+            VERIFY(!g_customView && !g_direct && !IsWindowEnabled(g_restartNvidia) && !IsWindowEnabled(g_restart));
+            r.adapter=1;r.gpu=r.adapters[1].name;r.identity=L"test/two";
+            r.request=r.defaultMw=150000;r.maxMw=200000;r.minMw=75000;r.ac=r.setter=true;r.enforced=150000;
+            PowerView::render();Navigate(win,0);
+            VERIFY(g_direct && !g_customView && PowerView::directMw()==150000);
+            VERIFY(SendMessageW(g_adapter,CB_GETCURSEL,0,0)==2 && !IsWindowVisible(g_platformEdit));
+            SetWindowTextW(g_nvEdit,L"160");VERIFY(Changes::Plan{}.ready());
+            renderPreview(win,"multi.bmp");
+            PowerView::session.record(r,{UserPower::Path::NVML,160000});r.request=160000;
+            PowerView::render();VERIFY(!IsWindowEnabled(g_adapter));PowerView::session={};
+            r.adapter=0;r.identity=L"test/one";r.request=125000;PowerView::render();
+            VERIFY(PowerView::directMw()==125000 && !Changes::Plan{}.power);
+            r=physical;PowerView::render();SetWindowTextW(g_wEdit,L"200");
+            VERIFY(!g_pickGpu && g_customView && !IsWindowVisible(g_adapter));
+            out<<"Two same-name GPUs, explicit selection, pending lock, independent drafts PASS"<<std::endl;
+        }
         Navigate(win,1);renderPreview(win,"offsets.bmp");
         Navigate(win,4);renderPreview(win,"profiles.bmp");
         VERIFY(Studio::win && !Studio::history.empty());
@@ -184,9 +448,10 @@ int wmain(int argc,wchar_t** argv){
             const auto actual=r;const auto savedView=PowerView::guard;
             r.ac=true;r.temperature=50;r.utilization=1;r.events=true;r.reasons=0;
             r.minMw=5000;r.maxMw=250000;r.draw=30000;
-            for(unsigned goal:{150000u,180000u,199900u,200000u,225000u,250000u}){
+            for(unsigned platform:{0u,316000u,350000u,375000u})
+            for(unsigned goal:{150000u,175000u,180000u,199900u,200000u,225000u,250000u}){
                 r.enforced=goal;
-                Pcf::View v{Pcf::Active,Pcf::None,goal/1000,0,goal,goal,goal,315000};
+                Pcf::View v{Pcf::Active,Pcf::None,goal/1000,0,goal,goal,goal,platform?platform:315000,platform};
                 PowerView::guard=v;
                 Studio::TuningReview review;
                 for(bool vf:{false,true}){
@@ -199,12 +464,20 @@ int wmain(int argc,wchar_t** argv){
                     auto bad=v;bad.f7-=2100;VERIFY(!review.matches(r,bad,vf));
                     bad=v;bad.pcf+=100;VERIFY(!review.matches(r,bad,vf));
                     bad=v;bad.total=210000;VERIFY(!review.matches(r,bad,vf));
+                    if(platform){
+                        bad=v;bad.total-=1000;VERIFY(!review.matches(r,bad,vf));
+                        bad=v;bad.total=bad.platformTarget=360000;VERIFY(!review.matches(r,bad,vf));
+                        after=r;after.host.bios=L"F.07";VERIFY(Studio::tuningBlock(after,v,vf));
+                        after=r;after.temperature=81;VERIFY(review.matches(after,v,vf));
+                        after.reasons=0x20;VERIFY(!review.matches(after,v,vf));
+                    }
                     for(auto state:{Pcf::Returning,Pcf::Checking,Pcf::Restored,Pcf::Unverified}){
                         bad=v;bad.state=state;VERIFY(!review.matches(r,bad,vf));
                     }
                     VERIFY(!review.recheck(vf)); // no actual PCF worker is running
                 }
             }
+            out<<"TPP 316/350/375 clock + curve review, clamping, target and firmware changes PASS"<<std::endl;
             PowerView::guard={};r.enforced=200000;
             VERIFY(!Studio::tuningBlock(r,PowerView::guard,true));
             VERIFY(g_curveMode && !Studio::hasCurve());
@@ -235,7 +508,29 @@ int wmain(int argc,wchar_t** argv){
             for(size_t i=100;i<next.size();i++)
                 VERIFY(curve.points[i].khz-initial[i]+next[i]==curve.points[100].khz-initial[100]);
             Studio::command(29);VERIFY(!g_popup);
-            Navigate(win,3);VERIFY(Studio::page==2);renderPreview(win,"monitor.bmp");
+            Navigate(win,3);VERIFY(Studio::page==2 && !Studio::history.empty());renderPreview(win,"monitor.bmp");
+            {
+                auto originalHistory=Studio::history;
+                auto sample=originalHistory.back();
+                Studio::history.clear();
+                for(unsigned i=0;i<120;i++){
+                    sample.ms=1000ULL*i;
+                    sample.cpu.temp=i<40?60:90;
+                    sample.cpu.package=i<40?20000:90000-i*100;
+                    sample.watts=i>=70 && i<76?UserPower::NA:i<40?30000:220000+i%5*2100;
+                    sample.cap=250000;sample.total=375000;
+                    Studio::history.push_back(sample);
+                }
+                renderPreview(win,"monitor-chart.bmp");
+                for(int view:{1,2,3,4,5,0}){
+                    SendMessageW(Studio::controls[view>=4?46+view:56+view],BM_CLICK,0,0);
+                    VERIFY(Studio::Monitor::mode==view && Studio::history.size()==120);
+                    if(view==4)renderPreview(win,"monitor-values.bmp");
+                    if(view==5)renderPreview(win,"monitor-policy.bmp");
+                    if(view==1)renderPreview(win,"monitor-temp.bmp");
+                }
+                Studio::history=originalHistory;
+            }
             Navigate(win,0);renderPreview(win,"power.bmp");
             SetWindowTextW(g_wEdit,L"174.9");SendMessageW(g_step[1],BM_CLICK,0,0);
             VERIFY(PowerView::targetMw(g_wEdit)==175000);
@@ -263,7 +558,27 @@ int wmain(int argc,wchar_t** argv){
                 VERIFY(PowerView::targetMw(g_wEdit)==previous);
                 const OffsetPlan memOnly;
                 VERIFY(memOnly.valid && memOnly.changed==1 && memOnly.request.SetMemory && !memOnly.request.SetCore);
-                VERIFY(bool(IsWindowEnabled(g_applyAll))==!Studio::tuningBlock(r,PowerView::guard,false) && g_drafts[1]);
+                {
+                    const auto before=r; const auto savedGuard=PowerView::guard;
+                    r=probe;r.defaultMw=95000;r.maxMw=250000;
+                    VERIFY(Pcf::platformReady(r,375000,previous));
+                    SetWindowTextW(g_platformEdit,L"375");
+                    const Changes::Plan combo;
+                    VERIFY(combo.ready() && combo.platform==375000 && combo.pcf && combo.offsets.request.SetMemory);
+                    VERIFY(combo.confirmText().find(L"375 W")!=std::wstring::npos);
+                    r.enforced=previous;
+                    PowerView::guard={Pcf::Active,Pcf::None,210,0,previous,previous,previous,375000,375000};
+                    const Changes::Plan clocks;
+                    VERIFY(clocks.ready() && clocks.tuning() && !clocks.power && !clocks.platform);
+                    PowerView::guard.total=350000;
+                    VERIFY(!Changes::Plan{}.ready());
+                    r=before;PowerView::guard=savedGuard;
+                    SetWindowTextW(g_platformEdit,L"315");
+                    out<<"Combined TPP + GPU + VRAM and frequency-only during a TPP session PASS"<<std::endl;
+                }
+                const bool combinedReady=Pcf::readyMw(r,previous) && r.temperature<85 &&
+                    !Studio::tuningBlock(r,PowerView::guard,false);
+                VERIFY(bool(IsWindowEnabled(g_applyAll))==combinedReady && g_drafts[1]);
                 Navigate(win,0);RefreshKeepingOffsets(win);Navigate(win,1);
                 VERIFY(ReadEditLong(g_tuneEdit[1],check) && check==changed && g_drafts[1]);
                 SetWindowTextW(g_tuneEdit[1],L"99999");VERIFY(!IsWindowEnabled(g_applyAll));
@@ -287,9 +602,21 @@ int wmain(int argc,wchar_t** argv){
                 Studio::preview=value;Studio::slotFound=true;return true;
             };
             const auto savedReading=r;
+            r.setter=r.ac=true;r.request=120000;r.minMw=5000;r.maxMw=175000;r.defaultMw=95000;
+            PowerView::render();
+            SendMessageW(g_combo,CB_SETCURSEL,PowerView::options.size()-1,0);PowerView::selection();
+            VERIFY(g_direct);SetWindowTextW(g_nvEdit,L"110.5");
+            Studio::saveOrLoad(true,capture);
+            VERIFY(p.nvml() && p.curve() && p.watts==110500 && !p.minutes && !p.celsius);
+            SetWindowTextW(g_nvEdit,L"100");r.minMw=115000;
+            Studio::saveOrLoad(false);VERIFY(PowerView::directMw()==100000);
+            r.minMw=5000;Studio::saveOrLoad(false);VERIFY(g_direct && PowerView::directMw()==110500);
+            SendMessageW(g_combo,CB_SETCURSEL,0,0);PowerView::selection();
+            r=savedReading;PowerView::render();
+            out<<"NVML profile round trip, range mismatch and no writes PASS"<<std::endl;
             Pcf::options={15,89};
             for(unsigned goal:{150000u,199900u,225000u,250000u}){
-                r.enforced=goal;r.utilization=100;
+                r.maxMw=250000;r.enforced=goal;r.utilization=100;
                 PowerView::guard={Pcf::Active,Pcf::None,goal/1000,0,goal,goal,goal,315000};
                 SetWindowTextW(g_wEdit,PowerView::digits(goal).c_str());
                 SetEditLong(g_guardEdit[0],15);SetEditLong(g_guardEdit[1],89);
@@ -341,10 +668,14 @@ int wmain(int argc,wchar_t** argv){
             for(unsigned dpi:{96u,120u,144u,192u}){
                 UiSetDpi(dpi);Studio::reflow();
                 SetWindowPos(win,nullptr,-16000,-16000,UiScale(928),UiScale(700),SWP_NOACTIVATE|SWP_NOZORDER);
-                for(unsigned tab:{0u,1u,3u,4u,5u}){
+                for(unsigned tab:{0u,1u,2u,3u,4u,5u}){
                     Navigate(win,tab);VERIFY(g_page==tab);
                     VERIFY(g_curveMode && !IsWindowEnabled(g_tuneEdit[0]) && !IsWindowEnabled(g_ocSlider[0]));
-                    VERIFY(bool(IsWindowVisible(g_panel))==(tab>=2 && tab<=4));
+                    VERIFY(bool(IsWindowVisible(g_panel))==(tab>=3 && tab<=4));
+                    VERIFY(bool(IsWindowVisible(CpuUi::edit[0]))==(tab==2));
+                    VERIFY(bool(IsWindowVisible(g_nav[2]))==(tab==5));
+                    VERIFY(bool(IsWindowVisible(Studio::controls[50]))==(tab==3));
+                    VERIFY(bool(IsWindowVisible(Studio::controls[60]))==(tab==4));
                     VERIFY(bool(IsWindowVisible(g_restartNvidia))==(tab==5));
                     VERIFY(bool(IsWindowVisible(g_tuneEdit[0]))==(tab==1));
                     VERIFY(bool(IsWindowVisible(g_guardEdit[0]))==(tab==0));
@@ -362,7 +693,7 @@ int wmain(int argc,wchar_t** argv){
             UiSetDpi(oldDpi);Studio::reflow();Navigate(win,1);Studio::openEditor(win);
             Studio::command(33);VERIFY(Studio::draft==initial);
             Studio::command(29);
-            out<<"Five tabs, shared drafts, guards, invalid edits, draft retention and 100/125/150/200% DPI PASS"<<std::endl;
+            out<<"Five tabs, nested CPU, six monitor views, shared drafts, guards, invalid edits, draft retention and 100/125/150/200% DPI PASS"<<std::endl;
         }
         std::vector<char> mem(20000);
         auto& head=*reinterpret_cast<Rtss::Header*>(mem.data());
@@ -419,8 +750,8 @@ int wmain(int argc,wchar_t** argv){
         }
         VERIFY(PowerView::guard.state==Pcf::Restored);
         VERIFY(activated && r.enforced==175000 && Pcf::inspect(r));
-        VERIFY(IsWindowEnabled(g_applyAll));
-        out<<"PCF "<<target<<", manual restore, verified 175, reapply enabled"<<std::endl;
+        VERIFY(!Changes::Plan{}.power && PowerView::watts()==Pcf::stockW);
+        out<<"PCF "<<target<<", manual restore, verified baseline, stale request cleared"<<std::endl;
     }
     DestroyWindow(win);UiDestroy();
     out<<"PASS"<<std::endl;
